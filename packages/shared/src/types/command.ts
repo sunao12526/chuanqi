@@ -1,0 +1,33 @@
+import type { Direction8, GridCoord, MoveMode } from './grid';
+
+/**
+ * 表现层 -> 逻辑内核 标准化输入指令（纯可序列化扁平结构）
+ */
+export type GameCommand =
+  | {
+      readonly type: 'CLICK_TILE';
+      readonly target: GridCoord;
+      readonly mode: MoveMode;
+    }
+  | {
+      readonly type: 'STEP_MOVE';
+      readonly direction: Direction8;
+      readonly mode: MoveMode;
+    }
+  | {
+      readonly type: 'STOP_MOVE';
+    }
+  | {
+      readonly type: 'USE_SKILL';
+      readonly skillId: string;
+      readonly targetEntityId?: string;
+      readonly targetTile?: GridCoord;
+    }
+  | {
+      readonly type: 'PICKUP_LOOT';
+      readonly lootId: string;
+    }
+  | {
+      readonly type: 'EQUIP_ITEM';
+      readonly itemInstanceId: string;
+    };
