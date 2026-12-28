@@ -1,8 +1,10 @@
 import {
   DIR8_OFFSETS,
   DISMANTLE_GOLD_BY_QUALITY,
+  EQUIPMENT_SETS,
   ITEM_TEMPLATES,
   LOOT_EXPIRE_MS,
+  MAX_ENHANCE_LEVEL,
   MAX_FRAME_DELTA_MS,
   MONSTER_TEMPLATES,
   QUALITY_RANK,
@@ -10,9 +12,15 @@ import {
   TICK_MS,
   WALK_STEP_MS,
   WARRIOR_SKILLS,
+  WORLD_MAPS,
+  getEnhanceGoldCost,
+  getEnhanceMultiplier,
+  getEnhanceSuccessRate,
+  type ActiveSetSummary,
   type Direction8,
   type EntitySnapshot,
   type EquipSlot,
+  type EquipmentSetId,
   type GameCommand,
   type GameEvent,
   type GridCoord,
@@ -43,6 +51,7 @@ import { LootSystem, type ActiveGroundLoot } from '../systems/LootSystem';
 import { updateMonsterFSM, type MonsterRuntime } from '../systems/MonsterAISystem';
 
 const BAG_CAPACITY = 40;
+const MAX_PLAYER_LEVEL = 30;
 
 const SLOT_SORT_ORDER: Readonly<Record<EquipSlot, number>> = {
   weapon: 0,
@@ -85,6 +94,7 @@ interface MutablePlayer {
   lootFilterQuality: ItemQuality;
   equipped: Partial<Record<EquipSlot, ItemInstance>>;
   bag: ItemInstance[];
+  activeSets: ActiveSetSummary[];
   actionLock: ActionLock | null;
   movePath: GridCoord[];
   moveMode: MoveMode;
@@ -114,19 +124,17 @@ function createStarterEquip(templateId: string, instanceId: string): ItemInstanc
     enhanceLevel: 0,
     baseStats: { ...tpl.baseStats },
     affixes: [],
+    setId: tpl.setId,
   };
 }
 
 /**
  * 20Hz 固定步长纯逻辑世界主控（Headless Simulation）
- * 阶段三完整 MVP 闭环：
- * - 移动寻路、战士战斗、怪物 5 状态 FSM、掉落词条
- * - 5 部位穿脱互换、总属性实时重算、40 格背包整理/分解/拾取过滤、外观变更事件
- * - 最小快照导出/校验/读档恢复（零浏览器 API 依赖）
+ * 阶段四扩充：多张递进地图切换与传送门、装备强化（+1~+12）、圣战/赤月套装激活、1~30 级成长曲线与 Boss 殿堂
  */
 export class GameWorld {
-  public readonly map: GridMap;
-  private readonly mapConfig: MapConfig;
+  public map: GridMap;
+  private mapConfig: MapConfig;
   private readonly player: MutablePlayer;
   private readonly monsters = new Map<string, MonsterRuntime>();
   private readonly groundLoots = new Map<string, ActiveGroundLoot>();
@@ -138,9 +146,9 @@ export class GameWorld {
   private commandQueue: GameCommand[] = [];
   private eventListeners = new Set<(event: GameEvent) => void>();
 
-  constructor(mapConfig: MapConfig, seed = 20261228) {
-    this.mapConfig = mapConfig;
-    this.map = new GridMap(mapConfig);
+  constructor(initialMapConfig: MapConfig, seed = 20261228) {
+    this.mapConfig = initialMapConfig;
+    this.map = new GridMap(initialMapConfig);
     this.rng = createSeededRng(seed);
 
     const starterWeapon = createStarterEquip('bronze_sword', 'starter_weapon_1');
@@ -149,7 +157,7 @@ export class GameWorld {
     this.player = {
       id: 'player_1',
       name: '落霞战神',
-      pos: { ...mapConfig.playerSpawn },
+      pos: { ...initialMapConfig.playerSpawn },
       facing: 4,
       hp: 360,
       maxHp: 360,
@@ -158,7 +166,7 @@ export class GameWorld {
       level: 1,
       exp: 0,
       nextLevelExp: 100,
-      gold: 50,
+      gold: 180,
       potions: 5,
       killCount: 0,
       minAtk: 12,
@@ -174,6 +182,7 @@ export class GameWorld {
         ...(starterArmor ? { armor: starterArmor } : {}),
       },
       bag: [],
+      activeSets: [],
       actionLock: null,
       movePath: [],
       moveMode: 'run',
@@ -192,14 +201,18 @@ export class GameWorld {
     this.spawnInitialMonsters();
   }
 
+  public getCurrentMapConfig(): MapConfig {
+    return this.mapConfig;
+  }
+
   /**
-   * 结合基础等级成长与当前穿戴装备（基础属性 + 极品词条）动态重建角色属性
+   * 结合基础等级成长、穿戴装备（含强化倍率）、极品词条与激活套装效果动态重建角色属性
    */
   private recomputePlayerStats(refillVitals = false): void {
     const p = this.player;
     const lvlOffset = p.level - 1;
 
-    let maxHp = 315 + lvlOffset * 55;
+    let maxHp = 315 + lvlOffset * 60;
     const maxMp = 120 + lvlOffset * 20;
     let minAtk = 12 + lvlOffset * 3;
     let maxAtk = 18 + lvlOffset * 5;
@@ -208,13 +221,20 @@ export class GameWorld {
     let critRate = 0.12;
     let lifesteal = 0.04;
 
+    const setCounts = new Map<EquipmentSetId, number>();
+
     for (const item of Object.values(p.equipped)) {
       if (!item) continue;
-      minAtk += item.baseStats.minAtk ?? 0;
-      maxAtk += item.baseStats.maxAtk ?? 0;
-      def += item.baseStats.def ?? 0;
-      maxHp += item.baseStats.hpMax ?? 0;
+      const mult = getEnhanceMultiplier(item.enhanceLevel);
+      minAtk += Math.round((item.baseStats.minAtk ?? 0) * mult);
+      maxAtk += Math.round((item.baseStats.maxAtk ?? 0) * mult);
+      def += Math.round((item.baseStats.def ?? 0) * mult);
+      maxHp += Math.round((item.baseStats.hpMax ?? 0) * mult);
       critRate += item.baseStats.critRate ?? 0;
+
+      if (item.setId) {
+        setCounts.set(item.setId, (setCounts.get(item.setId) ?? 0) + 1);
+      }
 
       for (const affix of item.affixes) {
         switch (affix.stat) {
@@ -240,14 +260,41 @@ export class GameWorld {
       }
     }
 
+    // 结算激活的套装效果
+    const activeSets: ActiveSetSummary[] = [];
+    for (const [setId, count] of setCounts.entries()) {
+      const cfg = EQUIPMENT_SETS[setId];
+      if (!cfg) continue;
+      const activeDescriptions: string[] = [];
+      for (const bonus of cfg.bonuses) {
+        if (count >= bonus.piecesRequired) {
+          activeDescriptions.push(bonus.description);
+          minAtk += bonus.minAtk ?? 0;
+          maxAtk += bonus.maxAtk ?? 0;
+          def += bonus.def ?? 0;
+          maxHp += bonus.hpMax ?? 0;
+          critRate += bonus.critRate ?? 0;
+          lifesteal += bonus.lifesteal ?? 0;
+          luck += bonus.luck ?? 0;
+        }
+      }
+      activeSets.push({
+        setId,
+        name: cfg.name,
+        equippedCount: count,
+        activeDescriptions,
+      });
+    }
+
+    p.activeSets = activeSets;
     p.maxHp = maxHp;
     p.maxMp = maxMp;
     p.minAtk = minAtk;
     p.maxAtk = Math.max(minAtk, maxAtk);
     p.def = def;
     p.luck = Math.min(9, luck);
-    p.critRate = Math.min(0.75, critRate);
-    p.lifesteal = Math.min(0.35, lifesteal);
+    p.critRate = Math.min(0.85, critRate);
+    p.lifesteal = Math.min(0.4, lifesteal);
 
     if (refillVitals) {
       p.hp = p.maxHp;
@@ -266,6 +313,39 @@ export class GameWorld {
       armorTemplateId: eq.armor?.templateId ?? null,
       wingsTemplateId: eq.wings?.templateId ?? null,
     };
+  }
+
+  public switchMap(targetMapId: string, targetSpawn?: GridCoord): boolean {
+    const nextConfig = WORLD_MAPS[targetMapId];
+    if (!nextConfig) return false;
+
+    this.mapConfig = nextConfig;
+    this.map = new GridMap(nextConfig);
+    this.monsters.clear();
+    this.groundLoots.clear();
+
+    const p = this.player;
+    const spawnCandidate = targetSpawn ?? nextConfig.playerSpawn;
+    const safeSpawn =
+      this.map.findNearestFreeTile(spawnCandidate, 3) ?? nextConfig.playerSpawn;
+    p.pos = { ...safeSpawn };
+    p.movePath = [];
+    p.chaseTargetId = null;
+    p.actionLock = null;
+    p.pendingHit = null;
+
+    this.map.setOccupant(p.pos.x, p.pos.y, p.id);
+    this.spawnInitialMonsters();
+
+    this.emit({
+      type: 'MAP_CHANGED',
+      tick: this.tick,
+      mapId: nextConfig.id,
+      snapshot: this.getSnapshot(),
+    });
+    this.emitStatsChanged(`已传送至【${nextConfig.name}】（推荐 ${nextConfig.recommendedLevel}）`);
+    this.emit({ type: 'SAVE_TRIGGERED', tick: this.tick, reason: 'map_change' });
+    return true;
   }
 
   public exportSaveSnapshot(savedAt = Date.now()): SaveSnapshot {
@@ -291,14 +371,21 @@ export class GameWorld {
     );
   }
 
-  /**
-   * 校验并恢复存档快照；损坏或篡改的快照直接返回 false
-   */
   public loadSaveSnapshot(raw: unknown): boolean {
     if (!verifySaveSnapshot(raw)) return false;
     const migrated = migrateSaveSnapshot(raw);
     const saved = migrated.player;
     const p = this.player;
+
+    // 若存档所在地图与当前不同，先切换地图
+    const targetMap = WORLD_MAPS[migrated.mapId] ?? this.mapConfig;
+    if (targetMap.id !== this.mapConfig.id) {
+      this.mapConfig = targetMap;
+      this.map = new GridMap(targetMap);
+      this.monsters.clear();
+      this.groundLoots.clear();
+      this.spawnInitialMonsters();
+    }
 
     const oldPos = { ...p.pos };
     const safePos = this.map.isWalkable(saved.pos.x, saved.pos.y)
@@ -326,7 +413,12 @@ export class GameWorld {
     p.hp = Math.min(p.maxHp, Math.max(1, saved.hp));
     p.mp = Math.min(p.maxMp, Math.max(0, saved.mp));
 
-    this.emitInitSnapshot();
+    this.emit({
+      type: 'MAP_CHANGED',
+      tick: this.tick,
+      mapId: this.mapConfig.id,
+      snapshot: this.getSnapshot(),
+    });
     this.emit({
       type: 'APPEARANCE_CHANGED',
       tick: this.tick,
@@ -344,7 +436,7 @@ export class GameWorld {
 
       for (let i = 0; i < zone.maxCount; i++) {
         const angle = (i / zone.maxCount) * Math.PI * 2;
-        const dist = 1 + (i % Math.max(1, zone.radius - 1));
+        const dist = zone.maxCount === 1 ? 0 : 1 + (i % Math.max(1, zone.radius - 1));
         const candidate: GridCoord = {
           x: Math.round(zone.center.x + Math.cos(angle) * dist),
           y: Math.round(zone.center.y + Math.sin(angle) * dist),
@@ -352,7 +444,7 @@ export class GameWorld {
         const tile = this.map.findNearestFreeTile(candidate, 4);
         if (!tile) continue;
 
-        const id = `monster_${seq++}`;
+        const id = `monster_${this.mapConfig.id}_${seq++}`;
         const runtime: MonsterRuntime = {
           id,
           template: tpl,
@@ -542,15 +634,74 @@ export class GameWorld {
         break;
       }
 
+      case 'ENHANCE_ITEM': {
+        this.tryEnhanceItem(cmd.targetKind, cmd.slot, cmd.itemInstanceId);
+        break;
+      }
+
       case 'SET_LOOT_FILTER': {
         this.player.lootFilterQuality = cmd.minQuality;
         this.emitStatsChanged();
         break;
       }
 
+      case 'TELEPORT_MAP': {
+        this.switchMap(cmd.targetMapId, cmd.targetSpawn);
+        break;
+      }
+
       default:
         break;
     }
+  }
+
+  private tryEnhanceItem(
+    targetKind: 'equipped' | 'bag',
+    slot?: EquipSlot,
+    itemInstanceId?: string
+  ): void {
+    const p = this.player;
+    let target: ItemInstance | undefined;
+    let bagIdx = -1;
+
+    if (targetKind === 'equipped' && slot) {
+      target = p.equipped[slot];
+    } else if (targetKind === 'bag' && itemInstanceId) {
+      bagIdx = p.bag.findIndex((i) => i.instanceId === itemInstanceId);
+      if (bagIdx !== -1) target = p.bag[bagIdx];
+    }
+
+    if (!target) return;
+    if (target.enhanceLevel >= MAX_ENHANCE_LEVEL) {
+      this.emitStatsChanged(`【${target.name}】已达最高强化等级 +${MAX_ENHANCE_LEVEL}`);
+      return;
+    }
+
+    const cost = getEnhanceGoldCost(target.enhanceLevel);
+    if (p.gold < cost) {
+      this.emitStatsChanged(`金币不足（强化需 ${cost} 金币，当前 ${p.gold} 金币）`);
+      return;
+    }
+
+    p.gold -= cost;
+    const rate = getEnhanceSuccessRate(target.enhanceLevel);
+    const success = this.rng() < rate;
+
+    if (success) {
+      const nextLevel = target.enhanceLevel + 1;
+      const updated: ItemInstance = { ...target, enhanceLevel: nextLevel };
+      if (targetKind === 'equipped' && slot) {
+        p.equipped[slot] = updated;
+        this.recomputePlayerStats(false);
+      } else if (bagIdx !== -1) {
+        p.bag[bagIdx] = updated;
+      }
+      this.emitStatsChanged(`强化成功！【${updated.name}】提升至 +${nextLevel}（属性 +${nextLevel * 12}%）`);
+    } else {
+      this.emitStatsChanged(`强化失败（成功率 ${Math.round(rate * 100)}%），装备完好无损`);
+    }
+
+    this.emit({ type: 'SAVE_TRIGGERED', tick: this.tick, reason: 'enhance' });
   }
 
   private tryEquipItem(itemInstanceId: string): void {
@@ -574,7 +725,7 @@ export class GameWorld {
       entityId: p.id,
       appearance: this.getPlayerAppearance(),
     });
-    this.emitStatsChanged(`已穿戴【${item.name}】`);
+    this.emitStatsChanged(`已穿戴【${item.name}${item.enhanceLevel > 0 ? ` +${item.enhanceLevel}` : ''}】`);
     this.emit({ type: 'SAVE_TRIGGERED', tick: this.tick, reason: 'equip_change' });
   }
 
@@ -608,7 +759,7 @@ export class GameWorld {
 
     const item = p.bag[idx]!;
     p.bag.splice(idx, 1);
-    const goldGain = DISMANTLE_GOLD_BY_QUALITY[item.quality];
+    const goldGain = DISMANTLE_GOLD_BY_QUALITY[item.quality] + item.enhanceLevel * 25;
     p.gold += goldGain;
 
     this.emitStatsChanged(`分解【${item.name}】获得 ${goldGain} 金币`);
@@ -631,7 +782,7 @@ export class GameWorld {
     if (p.mpRegenAccMs >= 1000) {
       p.mpRegenAccMs -= 1000;
       if (p.mp < p.maxMp) {
-        p.mp = Math.min(p.maxMp, p.mp + 3);
+        p.mp = Math.min(p.maxMp, p.mp + 4);
         cdChanged = true;
       }
     }
@@ -749,6 +900,18 @@ export class GameWorld {
       mode,
       durationMs,
     });
+
+    // 踏入传送门格子自动触发跨图传送
+    const portal = this.mapConfig.portals.find(
+      (pt) => GridMap.chebyshevDist(pt.pos, to) === 0
+    );
+    if (portal) {
+      if (p.level < portal.minLevel) {
+        this.emitStatsChanged(`需要达到 Lv.${portal.minLevel} 才能进入【${portal.label}】`);
+      } else {
+        this.switchMap(portal.targetMapId, portal.targetSpawn);
+      }
+    }
   }
 
   private tryCastPlayerSkill(
@@ -908,10 +1071,10 @@ export class GameWorld {
     let levelUpMsg: string | undefined;
     let leveledUp = false;
 
-    while (p.exp >= p.nextLevelExp) {
+    while (p.level < MAX_PLAYER_LEVEL && p.exp >= p.nextLevelExp) {
       p.exp -= p.nextLevelExp;
       p.level += 1;
-      p.nextLevelExp = Math.round(p.nextLevelExp * 1.5);
+      p.nextLevelExp = Math.round(p.nextLevelExp * 1.38);
       leveledUp = true;
       this.recomputePlayerStats(true);
       levelUpMsg = `恭喜升级！当前 Lv.${p.level}，生命与攻击力大幅提升`;
@@ -1026,7 +1189,7 @@ export class GameWorld {
         maxAtk: m.template.maxAtk,
         def: m.template.def,
         luck: 0,
-        critRate: m.template.isElite ? 0.12 : 0.05,
+        critRate: m.template.isBoss ? 0.18 : m.template.isElite ? 0.12 : 0.05,
         lifesteal: 0,
       },
       p.def,
@@ -1075,7 +1238,7 @@ export class GameWorld {
         mode: 'walk',
         durationMs: 120,
       });
-      this.emitStatsChanged('力竭倒下，已自动传回落霞安全区休整！');
+      this.emitStatsChanged(`力竭倒下，已自动传回【${this.mapConfig.name}】安全区休整！`);
       return;
     }
 
@@ -1092,7 +1255,6 @@ export class GameWorld {
       const minRank = QUALITY_RANK[p.lootFilterQuality];
       let bestDist = Infinity;
       for (const entry of this.groundLoots.values()) {
-        // 一键拾取过滤：自动跳过低于过滤品质的装备
         if (
           entry.snapshot.kind === 'equipment' &&
           QUALITY_RANK[entry.snapshot.quality] < minRank
@@ -1221,6 +1383,7 @@ export class GameWorld {
       alive: m.alive,
       aiState: m.aiState,
       isElite: m.template.isElite,
+      isBoss: m.template.isBoss,
       weaponId: null,
     };
   }
@@ -1249,6 +1412,7 @@ export class GameWorld {
       lootFilterQuality: p.lootFilterQuality,
       equipped: { ...p.equipped },
       bag: [...p.bag],
+      activeSets: [...p.activeSets],
       cooldownsMs: { ...p.cooldownsMs },
     };
   }

@@ -18,6 +18,12 @@ export type GameEvent =
       readonly snapshot: WorldSnapshot;
     }
   | {
+      readonly type: 'MAP_CHANGED';
+      readonly tick: number;
+      readonly mapId: string;
+      readonly snapshot: WorldSnapshot;
+    }
+  | {
       readonly type: 'TILE_CLICK_RESULT';
       readonly tick: number;
       readonly target: GridCoord;
@@ -122,5 +128,11 @@ export type GameEvent =
   | {
       readonly type: 'SAVE_TRIGGERED';
       readonly tick: number;
-      readonly reason: 'level_up' | 'rare_loot' | 'equip_change' | 'dismantle';
+      readonly reason:
+        | 'level_up'
+        | 'rare_loot'
+        | 'equip_change'
+        | 'dismantle'
+        | 'enhance'
+        | 'map_change';
     };

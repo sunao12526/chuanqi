@@ -26,10 +26,7 @@ function disposeObjectTree(group: THREE.Object3D): void {
 }
 
 /**
- * 主角低模占位与实时挂点换装系统：
- * - weaponSocket：右手武器挂点（青铜剑 / 斩马刀 / 炼狱战斧 / 裁决之杖）
- * - wingsSocket：背部翅膀挂点（赤金战翼动态摆动）
- * - armorMat：护甲材质实时切换（无甲 / 轻型战甲 / 重盔战甲）
+ * 主角低模占位与实时挂点换装系统（支持屠龙宝刀 / 裁决之杖 / 炼狱战斧 / 斩马刀 / 青铜剑 + 赤月战甲 + 赤金战翼）
  */
 export class PlayerPlaceholder {
   public readonly root = new THREE.Group();
@@ -97,12 +94,10 @@ export class PlayerPlaceholder {
     legs.castShadow = true;
     this.bodyGroup.add(legs);
 
-    // 右手武器挂点
     this.weaponSocket.name = 'RightHandWeaponSocket';
     this.weaponSocket.position.set(0.45, 0.86, 0.24);
     this.bodyGroup.add(this.weaponSocket);
 
-    // 背部翅膀挂点
     this.wingsSocket.name = 'BackWingsSocket';
     this.wingsSocket.position.set(0, 1.15, -0.22);
     this.bodyGroup.add(this.wingsSocket);
@@ -113,11 +108,7 @@ export class PlayerPlaceholder {
     this.targetPos.copy(p);
   }
 
-  /**
-   * 实时换装入口：清空旧挂点子节点并装配对应武器/翅膀/护甲，杜绝旧节点残留
-   */
   public applyAppearance(appearance: PlayerAppearance): void {
-    // 1. 武器挂点实时替换
     disposeObjectTree(this.weaponSocket);
     if (appearance.weaponTemplateId) {
       const qualityColor = appearance.weaponQuality
@@ -128,16 +119,16 @@ export class PlayerPlaceholder {
         appearance.weaponQuality === 'purple' ||
         appearance.weaponQuality === 'orange';
 
-      const weaponGroup = this.buildWeaponMesh(
-        appearance.weaponTemplateId,
-        qualityColor,
-        isGlowing
+      this.weaponSocket.add(
+        this.buildWeaponMesh(appearance.weaponTemplateId, qualityColor, isGlowing)
       );
-      this.weaponSocket.add(weaponGroup);
     }
 
-    // 2. 护甲材质实时切换
-    if (appearance.armorTemplateId === 'heavy_armor') {
+    if (appearance.armorTemplateId === 'crimson_armor') {
+      this.armorMat.color.setHex(0x6b0f1a);
+      this.armorMat.metalness = 0.82;
+      this.pauldronMat.color.setHex(0xf59e0b);
+    } else if (appearance.armorTemplateId === 'heavy_armor') {
       this.armorMat.color.setHex(0x8c1d1d);
       this.armorMat.metalness = 0.72;
       this.pauldronMat.color.setHex(0xd4a24c);
@@ -151,7 +142,6 @@ export class PlayerPlaceholder {
       this.pauldronMat.color.setHex(0x6b6054);
     }
 
-    // 3. 背部翅膀挂点实时替换
     disposeObjectTree(this.wingsSocket);
     this.leftWing = null;
     this.rightWing = null;
@@ -189,15 +179,24 @@ export class PlayerPlaceholder {
     const group = new THREE.Group();
     const handleMat = new THREE.MeshStandardMaterial({ color: 0x3b281c, roughness: 0.85 });
     const metalMat = new THREE.MeshStandardMaterial({
-      color: templateId === 'bronze_sword' ? 0xc28a4f : 0xd8dee6,
-      emissive: isGlowing ? glowHex : 0x000000,
-      emissiveIntensity: isGlowing ? 0.55 : 0,
-      roughness: 0.22,
-      metalness: 0.9,
+      color: templateId === 'dragon_slayer' ? 0xf59e0b : templateId === 'bronze_sword' ? 0xc28a4f : 0xd8dee6,
+      emissive: templateId === 'dragon_slayer' ? 0xea580c : isGlowing ? glowHex : 0x000000,
+      emissiveIntensity: templateId === 'dragon_slayer' ? 0.75 : isGlowing ? 0.55 : 0,
+      roughness: 0.2,
+      metalness: 0.92,
     });
 
-    if (templateId === 'purgatory_axe') {
-      // 炼狱战斧：长柄 + 双刃巨斧头
+    if (templateId === 'dragon_slayer') {
+      // 屠龙宝刀：霸气厚背暗金巨刃
+      const hilt = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.1, 0.16), handleMat);
+      hilt.position.y = 0.08;
+      group.add(hilt);
+
+      const blade = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.75, 0.34), metalMat);
+      blade.position.y = 0.92;
+      blade.castShadow = true;
+      group.add(blade);
+    } else if (templateId === 'purgatory_axe') {
       const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 1.45, 6), handleMat);
       shaft.position.y = 0.52;
       group.add(shaft);
@@ -207,7 +206,6 @@ export class PlayerPlaceholder {
       axeHead.castShadow = true;
       group.add(axeHead);
     } else if (templateId === 'judgment_rod') {
-      // 裁决之杖：粗重暗金权杖 + 顶部棱柱锤头
       const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.045, 1.55, 8), handleMat);
       shaft.position.y = 0.58;
       group.add(shaft);
@@ -217,13 +215,11 @@ export class PlayerPlaceholder {
       head.castShadow = true;
       group.add(head);
     } else if (templateId === 'zhanma_blade') {
-      // 斩马刀：宽背长刀
       const blade = new THREE.Mesh(new THREE.BoxGeometry(0.1, 1.45, 0.22), metalMat);
       blade.position.y = 0.6;
       blade.castShadow = true;
       group.add(blade);
     } else {
-      // 青铜剑：标准直剑
       const guard = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.06, 0.12), handleMat);
       guard.position.y = 0.08;
       group.add(guard);

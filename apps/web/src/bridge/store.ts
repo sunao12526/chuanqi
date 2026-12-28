@@ -1,5 +1,10 @@
 import { create } from 'zustand';
-import type { GridCoord, ItemQuality, PlayerHudStats } from '@chuanqi/shared';
+import {
+  TEST_MAP_CONFIG,
+  type GridCoord,
+  type ItemQuality,
+  type PlayerHudStats,
+} from '@chuanqi/shared';
 import type { SaveSlotSummary } from '../storage/SaveManager';
 
 interface HoverState {
@@ -22,17 +27,26 @@ export interface CombatLogEntry {
 export interface MinimapBlip {
   x: number;
   y: number;
-  kind: 'monster' | 'elite' | 'loot';
+  kind: 'monster' | 'elite' | 'boss' | 'loot';
   quality?: ItemQuality;
+}
+
+export interface BossHudInfo {
+  name: string;
+  hp: number;
+  maxHp: number;
+  alive: boolean;
 }
 
 export type ActiveModal = 'none' | 'inventory' | 'system';
 
 interface GameUiStore {
+  mapId: string;
   mapName: string;
   playerName: string;
   playerGrid: GridCoord;
   playerStats: PlayerHudStats;
+  bossHud: BossHudInfo | null;
   hover: HoverState;
   showGridLines: boolean;
   metrics: RenderMetrics;
@@ -44,6 +58,7 @@ interface GameUiStore {
   saveSlots: SaveSlotSummary[];
 
   setWorldMeta: (
+    mapId: string,
     mapName: string,
     playerName: string,
     playerGrid: GridCoord,
@@ -51,6 +66,7 @@ interface GameUiStore {
   ) => void;
   setPlayerGrid: (coord: GridCoord) => void;
   setPlayerStats: (stats: PlayerHudStats, logMessage?: string) => void;
+  setBossHud: (boss: BossHudInfo | null) => void;
   pushLog: (text: string) => void;
   setHover: (coord: GridCoord | null, walkable: boolean) => void;
   toggleGridLines: () => void;
@@ -71,7 +87,7 @@ const INITIAL_STATS: PlayerHudStats = {
   level: 1,
   exp: 0,
   nextLevelExp: 100,
-  gold: 50,
+  gold: 180,
   potions: 5,
   bagCount: 0,
   bagCapacity: 40,
@@ -85,21 +101,24 @@ const INITIAL_STATS: PlayerHudStats = {
   lootFilterQuality: 'white',
   equipped: {},
   bag: [],
+  activeSets: [],
   cooldownsMs: { basic_slash: 0, half_moon: 0, fire_sword: 0 },
 };
 
 export const useStage1Store = create<GameUiStore>((set) => ({
-  mapName: '落霞荒郊（测试地图）',
+  mapId: TEST_MAP_CONFIG.id,
+  mapName: TEST_MAP_CONFIG.name,
   playerName: '落霞战神',
   playerGrid: { x: 24, y: 24 },
   playerStats: INITIAL_STATS,
+  bossHud: null,
   hover: { coord: null, walkable: false },
   showGridLines: false,
   metrics: { fps: 60, drawCalls: 0, triangles: 0, zoom: 1 },
   logs: [
     {
       id: logSeq++,
-      text: '欢迎来到落霞荒郊！左键打怪、1/2 放技能、Space 拾取、B 打开背包换装、Esc 管理存档。',
+      text: '欢迎来到落霞荒郊！刷怪升级后可通过传送门或右上角地图传送前往幽暗矿洞与魔焰殿堂挑战赤月魔君。',
     },
   ],
   activeModal: 'none',
@@ -108,8 +127,8 @@ export const useStage1Store = create<GameUiStore>((set) => ({
   saveStatusText: '自动存档就绪',
   saveSlots: [],
 
-  setWorldMeta: (mapName, playerName, playerGrid, playerStats) =>
-    set({ mapName, playerName, playerGrid, playerStats }),
+  setWorldMeta: (mapId, mapName, playerName, playerGrid, playerStats) =>
+    set({ mapId, mapName, playerName, playerGrid, playerStats }),
   setPlayerGrid: (playerGrid) => set({ playerGrid }),
   setPlayerStats: (playerStats, logMessage) =>
     set((state) => ({
@@ -118,6 +137,7 @@ export const useStage1Store = create<GameUiStore>((set) => ({
         ? [...state.logs.slice(-14), { id: logSeq++, text: logMessage }]
         : state.logs,
     })),
+  setBossHud: (bossHud) => set({ bossHud }),
   pushLog: (text) =>
     set((state) => ({
       logs: [...state.logs.slice(-14), { id: logSeq++, text }],

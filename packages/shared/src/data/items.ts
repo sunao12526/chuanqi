@@ -1,6 +1,54 @@
-import type { ItemTemplate } from '../types/loot';
+import type {
+  EquipmentSetConfig,
+  EquipmentSetId,
+  ItemTemplate,
+} from '../types/loot';
+
+export const EQUIPMENT_SETS: Readonly<Record<EquipmentSetId, EquipmentSetConfig>> = {
+  saint_war: {
+    id: 'saint_war',
+    name: '圣战套装',
+    bonuses: [
+      {
+        piecesRequired: 2,
+        description: '(2) 圣战：攻击上限 +12，生命上限 +120',
+        maxAtk: 12,
+        hpMax: 120,
+      },
+      {
+        piecesRequired: 4,
+        description: '(4) 圣战：暴击率 +12%，吸血 +8%，幸运 +2',
+        critRate: 0.12,
+        lifesteal: 0.08,
+        luck: 2,
+      },
+    ],
+  },
+  crimson_demon: {
+    id: 'crimson_demon',
+    name: '赤月魔神套装',
+    bonuses: [
+      {
+        piecesRequired: 2,
+        description: '(2) 赤月：攻击 +10~22，物理防御 +12',
+        minAtk: 10,
+        maxAtk: 22,
+        def: 12,
+      },
+      {
+        piecesRequired: 4,
+        description: '(4) 赤月：暴击率 +18%，吸血 +10%，生命 +260，幸运 +3',
+        critRate: 0.18,
+        lifesteal: 0.1,
+        hpMax: 260,
+        luck: 3,
+      },
+    ],
+  },
+};
 
 export const ITEM_TEMPLATES: readonly ItemTemplate[] = [
+  // 基础与过渡装
   {
     id: 'bronze_sword',
     name: '青铜剑',
@@ -26,14 +74,6 @@ export const ITEM_TEMPLATES: readonly ItemTemplate[] = [
     visualColorHex: 0xdc2626,
   },
   {
-    id: 'judgment_rod',
-    name: '裁决之杖',
-    slot: 'weapon',
-    minLevel: 6,
-    baseStats: { minAtk: 18, maxAtk: 42, critRate: 0.08 },
-    visualColorHex: 0xf59e0b,
-  },
-  {
     id: 'light_armor',
     name: '轻型战甲',
     slot: 'armor',
@@ -42,12 +82,12 @@ export const ITEM_TEMPLATES: readonly ItemTemplate[] = [
     visualColorHex: 0x64748b,
   },
   {
-    id: 'heavy_armor',
-    name: '重盔战甲',
-    slot: 'armor',
-    minLevel: 4,
-    baseStats: { def: 14, hpMax: 110 },
-    visualColorHex: 0x991b1b,
+    id: 'iron_helmet',
+    name: '玄铁头盔',
+    slot: 'helmet',
+    minLevel: 2,
+    baseStats: { def: 5, hpMax: 40 },
+    visualColorHex: 0x71717a,
   },
   {
     id: 'power_ring',
@@ -57,12 +97,90 @@ export const ITEM_TEMPLATES: readonly ItemTemplate[] = [
     baseStats: { minAtk: 3, maxAtk: 9, critRate: 0.04 },
     visualColorHex: 0xeab308,
   },
+
+  // 圣战套装（4件）
+  {
+    id: 'judgment_rod',
+    name: '裁决之杖',
+    slot: 'weapon',
+    minLevel: 6,
+    baseStats: { minAtk: 18, maxAtk: 44, critRate: 0.08 },
+    visualColorHex: 0xf59e0b,
+    setId: 'saint_war',
+  },
+  {
+    id: 'saint_helmet',
+    name: '圣战头盔',
+    slot: 'helmet',
+    minLevel: 6,
+    baseStats: { def: 12, hpMax: 95, critRate: 0.03 },
+    visualColorHex: 0xd97706,
+    setId: 'saint_war',
+  },
+  {
+    id: 'heavy_armor',
+    name: '圣战宝甲',
+    slot: 'armor',
+    minLevel: 6,
+    baseStats: { def: 18, hpMax: 145 },
+    visualColorHex: 0x991b1b,
+    setId: 'saint_war',
+  },
+  {
+    id: 'saint_ring',
+    name: '圣战戒指',
+    slot: 'ring',
+    minLevel: 6,
+    baseStats: { minAtk: 6, maxAtk: 15, critRate: 0.05 },
+    visualColorHex: 0xf59e0b,
+    setId: 'saint_war',
+  },
+
+  // 赤月魔神套装（高阶/Boss 产出）
+  {
+    id: 'dragon_slayer',
+    name: '屠龙宝刀',
+    slot: 'weapon',
+    minLevel: 12,
+    baseStats: { minAtk: 30, maxAtk: 68, critRate: 0.12 },
+    visualColorHex: 0xf97316,
+    setId: 'crimson_demon',
+    bossOnly: true,
+  },
+  {
+    id: 'crimson_helmet',
+    name: '赤月魔盔',
+    slot: 'helmet',
+    minLevel: 10,
+    baseStats: { def: 18, hpMax: 150, critRate: 0.05 },
+    visualColorHex: 0xdc2626,
+    setId: 'crimson_demon',
+  },
+  {
+    id: 'crimson_armor',
+    name: '赤月战甲',
+    slot: 'armor',
+    minLevel: 10,
+    baseStats: { def: 26, hpMax: 220 },
+    visualColorHex: 0x7f1d1d,
+    setId: 'crimson_demon',
+  },
+  {
+    id: 'crimson_ring',
+    name: '赤月魔戒',
+    slot: 'ring',
+    minLevel: 10,
+    baseStats: { minAtk: 10, maxAtk: 24, critRate: 0.07 },
+    visualColorHex: 0xef4444,
+    setId: 'crimson_demon',
+  },
   {
     id: 'crimson_wings',
     name: '赤金战翼',
     slot: 'wings',
-    minLevel: 5,
-    baseStats: { maxAtk: 10, def: 8, hpMax: 80 },
+    minLevel: 8,
+    baseStats: { maxAtk: 14, def: 10, hpMax: 120 },
     visualColorHex: 0xf97316,
+    setId: 'crimson_demon',
   },
 ];

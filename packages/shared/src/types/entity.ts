@@ -1,6 +1,12 @@
 import type { MonsterAIState } from './combat';
 import type { Direction8, GridCoord } from './grid';
-import type { EquipSlot, GroundLootSnapshot, ItemInstance, ItemQuality } from './loot';
+import type {
+  ActiveSetSummary,
+  EquipSlot,
+  GroundLootSnapshot,
+  ItemInstance,
+  ItemQuality,
+} from './loot';
 
 export type EntityKind = 'player' | 'monster' | 'npc';
 
@@ -26,6 +32,7 @@ export interface EntitySnapshot {
   readonly alive: boolean;
   readonly aiState?: MonsterAIState;
   readonly isElite?: boolean;
+  readonly isBoss?: boolean;
   readonly weaponId: string | null;
   readonly appearance?: PlayerAppearance;
 }
@@ -52,6 +59,7 @@ export interface PlayerHudStats {
   readonly lootFilterQuality: ItemQuality;
   readonly equipped: Partial<Record<EquipSlot, ItemInstance>>;
   readonly bag: readonly ItemInstance[];
+  readonly activeSets: readonly ActiveSetSummary[];
   readonly cooldownsMs: Readonly<Record<string, number>>;
 }
 

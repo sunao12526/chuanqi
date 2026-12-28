@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import {
   TILE_SIZE,
+  WORLD_MAPS,
   type EquipSlot,
   type GameEvent,
   type GridCoord,
   type ItemQuality,
   type MapConfig,
   type SkillId,
+  type WorldSnapshot,
 } from '@chuanqi/shared';
 import type { ITransport } from '../bridge/ITransport';
 import { useStage1Store, type MinimapBlip } from '../bridge/store';
@@ -15,10 +17,15 @@ import {
   type EntityBarEntry,
   type LootLabelEntry,
 } from '../overlay/HudOverlay2D';
+import { AssetManager } from './AssetManager';
 import { GroundPicker } from './GroundPicker';
 import { LightingRig } from './LightingRig';
 import { LootVisual } from './LootVisual';
-import { buildMapScene, type BuiltMapScene } from './MapMeshBuilder';
+import {
+  buildMapScene,
+  getMapFogColor,
+  type BuiltMapScene,
+} from './MapMeshBuilder';
 import { MonsterVisual } from './MonsterVisual';
 import { PlayerPlaceholder } from './PlayerPlaceholder';
 import { SkillVfxManager } from './SkillVfxManager';
@@ -35,7 +42,7 @@ export interface RendererSaveCallback {
 export class GameRenderer {
   private readonly container: HTMLElement;
   private readonly transport: ITransport;
-  private readonly mapConfig: MapConfig;
+  private mapConfig: MapConfig;
   private readonly isWalkableCheck: (x: number, y: number) => boolean;
   private readonly saveCb?: RendererSaveCallback;
 
@@ -43,11 +50,12 @@ export class GameRenderer {
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.OrthographicCamera;
   private readonly lighting: LightingRig;
-  private readonly builtMap: BuiltMapScene;
+  private builtMap: BuiltMapScene;
   private readonly groundPicker: GroundPicker;
   private readonly player: PlayerPlaceholder;
   private readonly overlay: HudOverlay2D;
   private readonly vfx: SkillVfxManager;
+  private readonly assets: AssetManager;
 
   private readonly monsters = new Map<string, MonsterVisual>();
   private readonly loots = new Map<string, LootVisual>();
@@ -70,13 +78,13 @@ export class GameRenderer {
     container: HTMLElement,
     overlayCanvas: HTMLCanvasElement,
     transport: ITransport,
-    mapConfig: MapConfig,
+    initialMapConfig: MapConfig,
     isWalkableCheck: (x: number, y: number) => boolean,
     saveCb?: RendererSaveCallback
   ) {
     this.container = container;
     this.transport = transport;
-    this.mapConfig = mapConfig;
+    this.mapConfig = initialMapConfig;
     this.isWalkableCheck = isWalkableCheck;
     this.saveCb = saveCb;
 
@@ -93,22 +101,24 @@ export class GameRenderer {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x100e12);
-    this.scene.fog = new THREE.Fog(0x100e12, 34, 78);
+    const fogHex = getMapFogColor(initialMapConfig.theme);
+    this.scene.background = new THREE.Color(fogHex);
+    this.scene.fog = new THREE.Fog(fogHex, 34, 78);
 
     const aspect = width / height;
     const halfH = BASE_FRUSTUM_SIZE / 2;
     const halfW = halfH * aspect;
     this.camera = new THREE.OrthographicCamera(-halfW, halfW, halfH, -halfH, 0.5, 160);
 
+    this.assets = new AssetManager();
     this.lighting = new LightingRig(this.scene);
-    this.builtMap = buildMapScene(mapConfig);
+    this.builtMap = buildMapScene(initialMapConfig);
     this.builtMap.gridLines.visible = useStage1Store.getState().showGridLines;
     this.scene.add(this.builtMap.root);
 
     this.groundPicker = new GroundPicker(this.scene);
     this.vfx = new SkillVfxManager(this.scene);
-    this.player = new PlayerPlaceholder(mapConfig.playerSpawn);
+    this.player = new PlayerPlaceholder(initialMapConfig.playerSpawn);
     this.scene.add(this.player.root);
 
     this.cameraTarget.copy(this.player.root.position);
@@ -176,8 +186,20 @@ export class GameRenderer {
     this.transport.sendCommand({ type: 'DISMANTLE_ITEM', itemInstanceId });
   }
 
+  public triggerEnhanceItem(
+    targetKind: 'equipped' | 'bag',
+    slot?: EquipSlot,
+    itemInstanceId?: string
+  ): void {
+    this.transport.sendCommand({ type: 'ENHANCE_ITEM', targetKind, slot, itemInstanceId });
+  }
+
   public triggerSetLootFilter(minQuality: ItemQuality): void {
     this.transport.sendCommand({ type: 'SET_LOOT_FILTER', minQuality });
+  }
+
+  public triggerTeleportMap(targetMapId: string, targetSpawn?: GridCoord): void {
+    this.transport.sendCommand({ type: 'TELEPORT_MAP', targetMapId, targetSpawn });
   }
 
   public dispose(): void {
@@ -188,13 +210,79 @@ export class GameRenderer {
     this.unbindDomEvents();
     this.unsubscribeTransport?.();
     this.unsubscribeGridToggle?.();
+    this.clearDynamicEntities();
     this.groundPicker.dispose();
     this.vfx.dispose();
     this.builtMap.dispose();
+    this.assets.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentElement === this.container) {
       this.container.removeChild(this.renderer.domElement);
     }
+  }
+
+  private clearDynamicEntities(): void {
+    for (const m of this.monsters.values()) {
+      this.scene.remove(m.root);
+    }
+    this.monsters.clear();
+    for (const l of this.loots.values()) {
+      this.scene.remove(l.root);
+    }
+    this.loots.clear();
+  }
+
+  /**
+   * 跨图切换时彻底释放旧地图几何体与贴图显存，防止长时跨图显存泄漏
+   */
+  private rebuildForSnapshot(snapshot: WorldSnapshot): void {
+    const nextConfig = WORLD_MAPS[snapshot.mapId] ?? this.mapConfig;
+    if (nextConfig.id !== this.mapConfig.id) {
+      this.scene.remove(this.builtMap.root);
+      this.builtMap.dispose();
+
+      this.mapConfig = nextConfig;
+      this.builtMap = buildMapScene(nextConfig);
+      this.builtMap.gridLines.visible = useStage1Store.getState().showGridLines;
+      this.scene.add(this.builtMap.root);
+
+      const fogHex = getMapFogColor(nextConfig.theme);
+      this.scene.background = new THREE.Color(fogHex);
+      this.scene.fog = new THREE.Fog(fogHex, 34, 78);
+    }
+
+    this.clearDynamicEntities();
+
+    this.player.snapToGrid(snapshot.player.pos);
+    if (snapshot.player.appearance) {
+      this.player.applyAppearance(snapshot.player.appearance);
+    }
+    this.cameraTarget.copy(this.player.root.position);
+    this.syncCameraPosition();
+
+    const store = useStage1Store.getState();
+    store.setWorldMeta(
+      this.mapConfig.id,
+      this.mapConfig.name,
+      snapshot.player.name,
+      snapshot.player.pos,
+      snapshot.playerStats
+    );
+
+    let bossEnt = null;
+    for (const ent of snapshot.entities) {
+      if (ent.kind === 'monster') {
+        const mv = new MonsterVisual(ent);
+        this.monsters.set(ent.id, mv);
+        this.scene.add(mv.root);
+        if (ent.isBoss) bossEnt = ent;
+      }
+    }
+    store.setBossHud(
+      bossEnt
+        ? { name: bossEnt.name, hp: bossEnt.hp, maxHp: bossEnt.maxHp, alive: bossEnt.alive }
+        : null
+    );
   }
 
   private update(dtSec: number): void {
@@ -202,6 +290,9 @@ export class GameRenderer {
     this.groundPicker.update(dtSec);
     this.vfx.update(dtSec);
 
+    for (const ring of this.builtMap.portalRings) {
+      ring.rotation.z += dtSec * 1.4;
+    }
     for (const m of this.monsters.values()) {
       m.update(dtSec);
     }
@@ -251,6 +342,18 @@ export class GameRenderer {
         worldPos: pos,
       });
     }
+    // 传送门标签
+    for (const portal of this.mapConfig.portals) {
+      lootLabels.push({
+        name: `❖ ${portal.label}`,
+        quality: 'blue',
+        worldPos: new THREE.Vector3(
+          (portal.pos.x + 0.5) * TILE_SIZE,
+          2.6,
+          (portal.pos.y + 0.5) * TILE_SIZE
+        ),
+      });
+    }
 
     this.overlay.render(dtSec, this.camera, bars, lootLabels);
   }
@@ -263,34 +366,9 @@ export class GameRenderer {
   private handleGameEvent = (event: GameEvent): void => {
     const store = useStage1Store.getState();
     switch (event.type) {
-      case 'WORLD_INIT': {
-        this.player.snapToGrid(event.snapshot.player.pos);
-        if (event.snapshot.player.appearance) {
-          this.player.applyAppearance(event.snapshot.player.appearance);
-        }
-        this.cameraTarget.copy(this.player.root.position);
-        this.syncCameraPosition();
-        store.setWorldMeta(
-          this.mapConfig.name,
-          event.snapshot.player.name,
-          event.snapshot.player.pos,
-          event.snapshot.playerStats
-        );
-
-        // 同步怪物实例（支持读档后重绘不重复叠加）
-        for (const ent of event.snapshot.entities) {
-          if (ent.kind === 'monster') {
-            const existing = this.monsters.get(ent.id);
-            if (existing) {
-              if (ent.alive) existing.respawn(ent);
-              else existing.setDead();
-            } else {
-              const mv = new MonsterVisual(ent);
-              this.monsters.set(ent.id, mv);
-              this.scene.add(mv.root);
-            }
-          }
-        }
+      case 'WORLD_INIT':
+      case 'MAP_CHANGED': {
+        this.rebuildForSnapshot(event.snapshot);
         break;
       }
 
@@ -315,6 +393,14 @@ export class GameRenderer {
             const mv = new MonsterVisual(event.entity);
             this.monsters.set(event.entity.id, mv);
             this.scene.add(mv.root);
+          }
+          if (event.entity.isBoss) {
+            store.setBossHud({
+              name: event.entity.name,
+              hp: event.entity.hp,
+              maxHp: event.entity.maxHp,
+              alive: true,
+            });
           }
         }
         break;
@@ -356,6 +442,13 @@ export class GameRenderer {
         if (monster) {
           monster.hp = event.targetHp;
           if (!event.isMiss) monster.triggerHitFlash();
+          if (store.bossHud && monster.name === store.bossHud.name) {
+            store.setBossHud({
+              ...store.bossHud,
+              hp: event.targetHp,
+              alive: event.targetHp > 0,
+            });
+          }
         }
         if (event.isMiss) {
           this.overlay.spawnFloatingText(event.targetPos, 'MISS', '#a8a29e', 13, 28);
@@ -381,14 +474,24 @@ export class GameRenderer {
 
       case 'ENTITY_HEALED': {
         const m = this.monsters.get(event.entityId);
-        if (m) m.hp = event.hp;
+        if (m) {
+          m.hp = event.hp;
+          if (store.bossHud && m.name === store.bossHud.name) {
+            store.setBossHud({ ...store.bossHud, hp: event.hp });
+          }
+        }
         this.overlay.spawnFloatingText(event.pos, `+${event.amount}`, '#4ade80', 14, 34);
         break;
       }
 
       case 'ENTITY_DIED': {
         const m = this.monsters.get(event.entityId);
-        m?.setDead();
+        if (m) {
+          m.setDead();
+          if (store.bossHud && m.name === store.bossHud.name) {
+            store.setBossHud({ ...store.bossHud, hp: 0, alive: false });
+          }
+        }
         if (event.expGained) {
           this.overlay.spawnFloatingText(event.pos, `+${event.expGained} EXP`, '#c084fc', 13, 44);
         }
@@ -422,10 +525,11 @@ export class GameRenderer {
     }
   };
 
-  private pickInteractiveEntity(clientX: number, clientY: number): {
-    kind: 'monster' | 'loot';
-    id: string;
-  } | null {
+  private pickInteractiveEntity(clientX: number, clientY: number):
+    | { kind: 'monster'; id: string }
+    | { kind: 'loot'; id: string }
+    | { kind: 'portal'; targetMapId: string; targetSpawn: GridCoord }
+    | null {
     const rect = this.renderer.domElement.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
 
@@ -433,7 +537,7 @@ export class GameRenderer {
     this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     this.entityRaycaster.setFromCamera(this.pointerNdc, this.camera);
 
-    const targets: THREE.Object3D[] = [];
+    const targets: THREE.Object3D[] = [...this.builtMap.portalPickMeshes];
     for (const m of this.monsters.values()) {
       if (m.alive) targets.push(m.pickMesh);
     }
@@ -451,6 +555,13 @@ export class GameRenderer {
     }
     if (first.userData.pickKind === 'loot') {
       return { kind: 'loot', id: String(first.userData.lootId) };
+    }
+    if (first.userData.pickKind === 'portal') {
+      return {
+        kind: 'portal',
+        targetMapId: String(first.userData.targetMapId),
+        targetSpawn: first.userData.targetSpawn as GridCoord,
+      };
     }
     return null;
   }
@@ -470,7 +581,6 @@ export class GameRenderer {
       this.fpsElapsed = 0;
     }
 
-    // 小地图低频刷新（4Hz），避免每帧触发 React 重绘
     this.minimapElapsed += dtSec;
     if (this.minimapElapsed >= 0.25) {
       this.minimapElapsed = 0;
@@ -480,7 +590,7 @@ export class GameRenderer {
         blips.push({
           x: Math.floor(m.root.position.x / TILE_SIZE),
           y: Math.floor(m.root.position.z / TILE_SIZE),
-          kind: m.isElite ? 'elite' : 'monster',
+          kind: m.name.includes('首领') ? 'boss' : m.isElite ? 'elite' : 'monster',
         });
       }
       for (const l of this.loots.values()) {
@@ -531,8 +641,10 @@ export class GameRenderer {
     if (picked) {
       if (picked.kind === 'monster') {
         this.transport.sendCommand({ type: 'ATTACK_ENTITY', targetEntityId: picked.id });
-      } else {
+      } else if (picked.kind === 'loot') {
         this.transport.sendCommand({ type: 'PICKUP_LOOT', lootId: picked.id });
+      } else if (picked.kind === 'portal') {
+        this.triggerTeleportMap(picked.targetMapId, picked.targetSpawn);
       }
       return;
     }

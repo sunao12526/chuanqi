@@ -10,13 +10,9 @@ export interface SkillTemplate {
   readonly keyHint: string;
   readonly mpCost: number;
   readonly cooldownMs: number;
-  /** 前摇耗时（毫秒，期间锁定移动） */
   readonly windupMs: number;
-  /** 判定帧耗时（毫秒，期间锁定移动） */
   readonly activeMs: number;
-  /** 后摇耗时（毫秒，末尾可被移动指令提前取消实现走砍） */
   readonly recoveryMs: number;
-  /** 网格攻击距离（切比雪夫距离） */
   readonly range: number;
   readonly damageMultiplier: number;
   readonly bonusCritRate: number;
@@ -42,4 +38,5 @@ export interface MonsterTemplate {
   readonly accentHex: number;
   readonly scale: number;
   readonly isElite: boolean;
+  readonly isBoss?: boolean;
 }

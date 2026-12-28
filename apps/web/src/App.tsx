@@ -69,7 +69,6 @@ export const App: React.FC = () => {
     renderer.start();
     transport.start();
 
-    // 启动时尝试从 IndexedDB 自动恢复最近一份校验通过的滚动快照
     void (async () => {
       const loaded = await saveManager.loadLatestValidSnapshot();
       const slots = await saveManager.listSlots();
@@ -85,7 +84,6 @@ export const App: React.FC = () => {
       }
     })();
 
-    // 每 60 秒定时静默自动落盘
     const intervalId = window.setInterval(() => {
       void performSave('定时保存');
     }, AUTO_SAVE_INTERVAL_MS);
@@ -152,18 +150,14 @@ export const App: React.FC = () => {
 
   return (
     <div className="relative h-full w-full overflow-hidden bg-obsidian">
-      {/* 1. 底层 WebGL 3D 主画布 */}
       <div ref={webglContainerRef} className="absolute inset-0 h-full w-full" />
-
-      {/* 2. 中层 2D Canvas 顶层叠加层（完全穿透鼠标事件） */}
       <canvas
         ref={overlayCanvasRef}
         className="pointer-events-none absolute inset-0 h-full w-full"
       />
-
-      {/* 3. 顶层 React 重度 RPG 业务界面 */}
       <GameHud
         onResetZoom={() => rendererRef.current?.resetZoom()}
+        onTeleportMap={(mapId) => rendererRef.current?.triggerTeleportMap(mapId)}
         onCastSkill={(skillId) => rendererRef.current?.triggerSkill(skillId)}
         onPickup={() => rendererRef.current?.triggerPickupNearby()}
         onUsePotion={() => rendererRef.current?.triggerUsePotion()}
@@ -171,6 +165,7 @@ export const App: React.FC = () => {
         onUnequip={(slot) => rendererRef.current?.triggerUnequipItem(slot)}
         onSortBag={() => rendererRef.current?.triggerSortBag()}
         onDismantle={(id) => rendererRef.current?.triggerDismantleItem(id)}
+        onEnhance={(kind, slot, id) => rendererRef.current?.triggerEnhanceItem(kind, slot, id)}
         onSetLootFilter={(q) => rendererRef.current?.triggerSetLootFilter(q)}
         onManualSave={() => performSave('手动保存')}
         onExportSave={handleExportSave}

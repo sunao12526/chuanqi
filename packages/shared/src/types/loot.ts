@@ -6,6 +6,8 @@ export type EquipSlot = 'weapon' | 'armor' | 'helmet' | 'ring' | 'wings';
 
 export type AffixStat = 'atkMax' | 'def' | 'critRate' | 'lifesteal' | 'hpMax' | 'luck';
 
+export type EquipmentSetId = 'saint_war' | 'crimson_demon';
+
 export interface ItemAffix {
   readonly stat: AffixStat;
   readonly value: number;
@@ -20,6 +22,31 @@ export interface EquipBaseStats {
   readonly critRate?: number;
 }
 
+export interface EquipmentSetBonus {
+  readonly piecesRequired: number;
+  readonly description: string;
+  readonly minAtk?: number;
+  readonly maxAtk?: number;
+  readonly def?: number;
+  readonly hpMax?: number;
+  readonly critRate?: number;
+  readonly lifesteal?: number;
+  readonly luck?: number;
+}
+
+export interface EquipmentSetConfig {
+  readonly id: EquipmentSetId;
+  readonly name: string;
+  readonly bonuses: readonly EquipmentSetBonus[];
+}
+
+export interface ActiveSetSummary {
+  readonly setId: EquipmentSetId;
+  readonly name: string;
+  readonly equippedCount: number;
+  readonly activeDescriptions: readonly string[];
+}
+
 export interface ItemTemplate {
   readonly id: string;
   readonly name: string;
@@ -27,6 +54,9 @@ export interface ItemTemplate {
   readonly minLevel: number;
   readonly baseStats: EquipBaseStats;
   readonly visualColorHex: number;
+  readonly setId?: EquipmentSetId;
+  /** 仅限高阶/Boss 掉落池产出 */
+  readonly bossOnly?: boolean;
 }
 
 export interface ItemInstance {
@@ -38,6 +68,7 @@ export interface ItemInstance {
   readonly enhanceLevel: number;
   readonly baseStats: EquipBaseStats;
   readonly affixes: readonly ItemAffix[];
+  readonly setId?: EquipmentSetId;
 }
 
 export type LootKind = 'gold' | 'potion' | 'equipment';
@@ -50,6 +81,22 @@ export interface GroundLootSnapshot {
   readonly quality: ItemQuality;
   readonly goldAmount?: number;
   readonly item?: ItemInstance;
+}
+
+export const MAX_ENHANCE_LEVEL = 12;
+
+export function getEnhanceGoldCost(currentLevel: number): number {
+  return Math.round(60 * Math.pow(1.45, currentLevel));
+}
+
+export function getEnhanceSuccessRate(currentLevel: number): number {
+  if (currentLevel < 5) return 1.0;
+  return Math.max(0.35, 1.0 - (currentLevel - 4) * 0.08);
+}
+
+/** 每强化 +1 级，装备基础攻/防/生命属性提升 12% */
+export function getEnhanceMultiplier(enhanceLevel: number): number {
+  return 1 + enhanceLevel * 0.12;
 }
 
 export const QUALITY_RANK: Readonly<Record<ItemQuality, number>> = {

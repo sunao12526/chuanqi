@@ -52,6 +52,17 @@ export type GameCommand =
       readonly itemInstanceId: string;
     }
   | {
+      readonly type: 'ENHANCE_ITEM';
+      readonly targetKind: 'equipped' | 'bag';
+      readonly slot?: EquipSlot;
+      readonly itemInstanceId?: string;
+    }
+  | {
       readonly type: 'SET_LOOT_FILTER';
       readonly minQuality: ItemQuality;
+    }
+  | {
+      readonly type: 'TELEPORT_MAP';
+      readonly targetMapId: string;
+      readonly targetSpawn?: GridCoord;
     };

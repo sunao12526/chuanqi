@@ -8,6 +8,7 @@ export * from './types/command';
 export * from './types/event';
 export * from './types/config';
 export * from './data/testMap';
+export * from './data/maps';
 export * from './data/skills';
 export * from './data/monsters';
 export * from './data/items';
