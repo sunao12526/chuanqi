@@ -1,0 +1,68 @@
+import type { ItemTemplate } from '../types/loot';
+
+export const ITEM_TEMPLATES: readonly ItemTemplate[] = [
+  {
+    id: 'bronze_sword',
+    name: '青铜剑',
+    slot: 'weapon',
+    minLevel: 1,
+    baseStats: { minAtk: 6, maxAtk: 14 },
+    visualColorHex: 0xb47b44,
+  },
+  {
+    id: 'zhanma_blade',
+    name: '斩马刀',
+    slot: 'weapon',
+    minLevel: 2,
+    baseStats: { minAtk: 10, maxAtk: 22 },
+    visualColorHex: 0x94a3b8,
+  },
+  {
+    id: 'purgatory_axe',
+    name: '炼狱战斧',
+    slot: 'weapon',
+    minLevel: 4,
+    baseStats: { minAtk: 14, maxAtk: 34, critRate: 0.05 },
+    visualColorHex: 0xdc2626,
+  },
+  {
+    id: 'judgment_rod',
+    name: '裁决之杖',
+    slot: 'weapon',
+    minLevel: 6,
+    baseStats: { minAtk: 18, maxAtk: 42, critRate: 0.08 },
+    visualColorHex: 0xf59e0b,
+  },
+  {
+    id: 'light_armor',
+    name: '轻型战甲',
+    slot: 'armor',
+    minLevel: 1,
+    baseStats: { def: 6, hpMax: 45 },
+    visualColorHex: 0x64748b,
+  },
+  {
+    id: 'heavy_armor',
+    name: '重盔战甲',
+    slot: 'armor',
+    minLevel: 4,
+    baseStats: { def: 14, hpMax: 110 },
+    visualColorHex: 0x991b1b,
+  },
+  {
+    id: 'power_ring',
+    name: '力量戒指',
+    slot: 'ring',
+    minLevel: 3,
+    baseStats: { minAtk: 3, maxAtk: 9, critRate: 0.04 },
+    visualColorHex: 0xeab308,
+  },
+  {
+    id: 'crimson_wings',
+    name: '赤金战翼',
+    slot: 'wings',
+    minLevel: 5,
+    baseStats: { maxAtk: 10, def: 8, hpMax: 80 },
+    visualColorHex: 0xf97316,
+  },
+];

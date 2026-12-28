@@ -1,37 +1,68 @@
 import * as THREE from 'three';
-import { TILE_SIZE, type GridCoord } from '@chuanqi/shared';
+import {
+  QUALITY_COLOR_CSS,
+  TILE_SIZE,
+  type GridCoord,
+  type ItemQuality,
+} from '@chuanqi/shared';
 
-interface FloatingToast {
+export interface EntityBarEntry {
+  name: string;
+  worldHead: THREE.Vector3;
+  hpRatio: number;
+  isPlayer: boolean;
+  isElite?: boolean;
+  statusTag?: string;
+}
+
+export interface LootLabelEntry {
+  name: string;
+  quality: ItemQuality;
+  worldPos: THREE.Vector3;
+}
+
+interface PooledFloatingText {
+  active: boolean;
   worldPos: THREE.Vector3;
   text: string;
   color: string;
+  fontSize: number;
   ageSec: number;
   maxAgeSec: number;
+  risePx: number;
 }
 
-export interface OverlayRenderInput {
-  playerName: string;
-  playerHeadWorld: THREE.Vector3;
-  hpRatio: number;
-}
+const FLOAT_POOL_CAPACITY = 96;
 
 /**
  * 2D Canvas 顶层叠加层（覆盖 WebGL 画布、pointer-events: none 完全穿透）
- * 批量投影 3D 坐标绘制头顶名称、血条与点击坐标飘字，避免高频 DOM 重排
+ * 内置预分配伤害飘字对象池，杜绝群怪战斗 GC 掉帧
  */
 export class HudOverlay2D {
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
   private readonly projVec = new THREE.Vector3();
+  private readonly pool: PooledFloatingText[];
   private width = 1;
   private height = 1;
-  private toasts: FloatingToast[] = [];
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('2D Overlay Canvas context unavailable');
     this.ctx = ctx;
+
+    // 预分配对象池
+    this.pool = Array.from({ length: FLOAT_POOL_CAPACITY }, () => ({
+      active: false,
+      worldPos: new THREE.Vector3(),
+      text: '',
+      color: '#ffffff',
+      fontSize: 13,
+      ageSec: 0,
+      maxAgeSec: 0.9,
+      risePx: 32,
+    }));
   }
 
   public resize(width: number, height: number): void {
@@ -43,73 +74,112 @@ export class HudOverlay2D {
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
+  public spawnFloatingText(
+    coord: GridCoord,
+    text: string,
+    color: string,
+    fontSize = 14,
+    risePx = 38
+  ): void {
+    let slot = this.pool.find((p) => !p.active);
+    if (!slot) {
+      // 池满时复用最老实例
+      slot = this.pool.reduce((oldest, cur) => (cur.ageSec > oldest.ageSec ? cur : oldest));
+    }
+    slot.active = true;
+    slot.worldPos.set(
+      (coord.x + 0.5) * TILE_SIZE + (Math.random() - 0.5) * 0.4,
+      1.6,
+      (coord.y + 0.5) * TILE_SIZE + (Math.random() - 0.5) * 0.4
+    );
+    slot.text = text;
+    slot.color = color;
+    slot.fontSize = fontSize;
+    slot.ageSec = 0;
+    slot.maxAgeSec = 0.95;
+    slot.risePx = risePx;
+  }
+
   public pushClickToast(coord: GridCoord, accepted: boolean): void {
-    this.toasts.push({
-      worldPos: new THREE.Vector3(
-        (coord.x + 0.5) * TILE_SIZE,
-        0.55,
-        (coord.y + 0.5) * TILE_SIZE
-      ),
-      text: accepted ? `(${coord.x}, ${coord.y})` : `阻挡 (${coord.x}, ${coord.y})`,
-      color: accepted ? '#f5d07a' : '#f87171',
-      ageSec: 0,
-      maxAgeSec: 0.9,
-    });
-    if (this.toasts.length > 16) {
-      this.toasts.shift();
+    if (!accepted) {
+      this.spawnFloatingText(coord, `阻挡 (${coord.x},${coord.y})`, '#f87171', 12, 24);
     }
   }
 
-  public render(dtSec: number, camera: THREE.Camera, input: OverlayRenderInput): void {
+  public render(
+    dtSec: number,
+    camera: THREE.Camera,
+    entities: readonly EntityBarEntry[],
+    loots: readonly LootLabelEntry[]
+  ): void {
     const ctx = this.ctx;
     ctx.clearRect(0, 0, this.width, this.height);
 
-    // 1. 绘制主角头顶名称与血条
-    const screen = this.projectToScreen(input.playerHeadWorld, camera);
-    if (screen) {
-      const barW = 54;
+    // 1. 批量绘制地面装备高亮名称标签
+    ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    for (const loot of loots) {
+      const p = this.projectToScreen(loot.worldPos, camera);
+      if (!p) continue;
+      const padX = 5;
+      const textW = ctx.measureText(loot.name).width;
+      ctx.fillStyle = 'rgba(10, 9, 12, 0.72)';
+      ctx.fillRect(p.x - textW / 2 - padX, p.y - 13, textW + padX * 2, 16);
+      ctx.fillStyle = QUALITY_COLOR_CSS[loot.quality];
+      ctx.fillText(loot.name, p.x, p.y - 1);
+    }
+
+    // 2. 批量绘制主角与怪物头顶名称与血条
+    for (const ent of entities) {
+      const screen = this.projectToScreen(ent.worldHead, camera);
+      if (!screen) continue;
+      const barW = ent.isElite ? 66 : 54;
       const barH = 6;
       const bx = Math.round(screen.x - barW / 2);
       const by = Math.round(screen.y - 16);
 
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.78)';
       ctx.fillRect(bx - 1, by - 1, barW + 2, barH + 2);
-      ctx.fillStyle = '#c82828';
-      ctx.fillRect(bx, by, Math.round(barW * input.hpRatio), barH);
+      ctx.fillStyle = ent.isPlayer ? '#22c55e' : ent.isElite ? '#f59e0b' : '#dc2626';
+      ctx.fillRect(bx, by, Math.round(barW * Math.max(0, Math.min(1, ent.hpRatio))), barH);
 
-      ctx.font = '600 12px system-ui, -apple-system, sans-serif';
+      const label = ent.statusTag ? `${ent.name} [${ent.statusTag}]` : ent.name;
+      ctx.font = ent.isElite
+        ? '700 12px system-ui, -apple-system, sans-serif'
+        : '600 12px system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'center';
       ctx.lineWidth = 3;
-      ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
-      ctx.strokeText(input.playerName, screen.x, by - 6);
-      ctx.fillStyle = '#f8e7c2';
-      ctx.fillText(input.playerName, screen.x, by - 6);
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.88)';
+      ctx.strokeText(label, screen.x, by - 6);
+      ctx.fillStyle = ent.isPlayer ? '#fde68a' : ent.isElite ? '#fb923c' : '#e7e5e4';
+      ctx.fillText(label, screen.x, by - 6);
     }
 
-    // 2. 绘制点击网格坐标飘字反馈
-    const remaining: FloatingToast[] = [];
-    for (const toast of this.toasts) {
-      toast.ageSec += dtSec;
-      if (toast.ageSec >= toast.maxAgeSec) continue;
-
-      const progress = toast.ageSec / toast.maxAgeSec;
-      const pos = this.projectToScreen(toast.worldPos, camera);
-      if (pos) {
-        ctx.save();
-        ctx.globalAlpha = 1 - progress;
-        ctx.font = '600 12px ui-monospace, SFMono-Regular, monospace';
-        ctx.textAlign = 'center';
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
-        const y = pos.y - progress * 26;
-        ctx.strokeText(toast.text, pos.x, y);
-        ctx.fillStyle = toast.color;
-        ctx.fillText(toast.text, pos.x, y);
-        ctx.restore();
+    // 3. 从对象池绘制伤害/暴击/回血飘字
+    for (const item of this.pool) {
+      if (!item.active) continue;
+      item.ageSec += dtSec;
+      if (item.ageSec >= item.maxAgeSec) {
+        item.active = false;
+        continue;
       }
-      remaining.push(toast);
+
+      const progress = item.ageSec / item.maxAgeSec;
+      const pos = this.projectToScreen(item.worldPos, camera);
+      if (!pos) continue;
+
+      ctx.save();
+      ctx.globalAlpha = 1 - progress * progress;
+      ctx.font = `800 ${item.fontSize}px ui-monospace, SFMono-Regular, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.9)';
+      const y = pos.y - progress * item.risePx;
+      ctx.strokeText(item.text, pos.x, y);
+      ctx.fillStyle = item.color;
+      ctx.fillText(item.text, pos.x, y);
+      ctx.restore();
     }
-    this.toasts = remaining;
   }
 
   private projectToScreen(

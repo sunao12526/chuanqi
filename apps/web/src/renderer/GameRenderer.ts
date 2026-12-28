@@ -1,21 +1,33 @@
 import * as THREE from 'three';
-import { type GameEvent, type GridCoord, type MapConfig } from '@chuanqi/shared';
+import {
+  type GameEvent,
+  type GridCoord,
+  type MapConfig,
+  type SkillId,
+} from '@chuanqi/shared';
 import type { ITransport } from '../bridge/ITransport';
 import { useStage1Store } from '../bridge/store';
-import { HudOverlay2D } from '../overlay/HudOverlay2D';
+import {
+  HudOverlay2D,
+  type EntityBarEntry,
+  type LootLabelEntry,
+} from '../overlay/HudOverlay2D';
 import { GroundPicker } from './GroundPicker';
 import { LightingRig } from './LightingRig';
+import { LootVisual } from './LootVisual';
 import { buildMapScene, type BuiltMapScene } from './MapMeshBuilder';
+import { MonsterVisual } from './MonsterVisual';
 import { PlayerPlaceholder } from './PlayerPlaceholder';
+import { SkillVfxManager } from './SkillVfxManager';
 
 const BASE_FRUSTUM_SIZE = 20;
 const MIN_ZOOM = 0.65;
 const MAX_ZOOM = 1.85;
-// 锁定 45° 俯仰角 + 45° 偏航角：水平向量 (1, 0, 1) 长度 sqrt(2)，高度 sqrt(2) -> 严格 45°
 const CAMERA_ISO_OFFSET = new THREE.Vector3(26, 26 * Math.SQRT2, 26);
 
 /**
- * 原生 Three.js 2.5D 锁视角渲染器（完全绕开 React 虚拟 DOM 独立 60-144 FPS 运行）
+ * 原生 Three.js 2.5D 锁视角渲染器
+ * 阶段二新增：活跃怪物/掉落简化包围盒点选、技能光效、品质冲天光柱与对象池伤害飘字
  */
 export class GameRenderer {
   private readonly container: HTMLElement;
@@ -31,9 +43,15 @@ export class GameRenderer {
   private readonly groundPicker: GroundPicker;
   private readonly player: PlayerPlaceholder;
   private readonly overlay: HudOverlay2D;
+  private readonly vfx: SkillVfxManager;
+
+  private readonly monsters = new Map<string, MonsterVisual>();
+  private readonly loots = new Map<string, LootVisual>();
+  private readonly entityRaycaster = new THREE.Raycaster();
+  private readonly pointerNdc = new THREE.Vector2();
 
   private readonly cameraTarget = new THREE.Vector3();
-  private readonly headWorldPos = new THREE.Vector3();
+  private readonly tempHeadPos = new THREE.Vector3();
   private zoom = 1.0;
 
   private rafId: number | null = null;
@@ -58,7 +76,6 @@ export class GameRenderer {
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
 
-    // 1. WebGLRenderer（ACES Filmic 色调映射 + 柔和阴影）
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(width, height);
@@ -68,23 +85,21 @@ export class GameRenderer {
     this.renderer.toneMappingExposure = 1.05;
     container.appendChild(this.renderer.domElement);
 
-    // 2. 暗黑氛围场景与距离雾效
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x100e12);
     this.scene.fog = new THREE.Fog(0x100e12, 34, 78);
 
-    // 3. 45° 正交锁视角摄像机
     const aspect = width / height;
     const halfH = BASE_FRUSTUM_SIZE / 2;
     const halfW = halfH * aspect;
     this.camera = new THREE.OrthographicCamera(-halfW, halfW, halfH, -halfH, 0.5, 160);
 
-    // 4. 光照、地图合批、O(1) 拾取器、主角占位模型、2D 顶层叠加层
     this.lighting = new LightingRig(this.scene);
     this.builtMap = buildMapScene(mapConfig);
     this.scene.add(this.builtMap.root);
 
     this.groundPicker = new GroundPicker(this.scene);
+    this.vfx = new SkillVfxManager(this.scene);
     this.player = new PlayerPlaceholder(mapConfig.playerSpawn);
     this.scene.add(this.player.root);
 
@@ -94,7 +109,6 @@ export class GameRenderer {
     this.overlay = new HudOverlay2D(overlayCanvas);
     this.overlay.resize(width, height);
 
-    // 5. 绑定输入事件与核心事件流
     this.bindDomEvents();
     this.unsubscribeTransport = this.transport.subscribe(this.handleGameEvent);
     this.unsubscribeGridToggle = useStage1Store.subscribe((state) => {
@@ -112,14 +126,7 @@ export class GameRenderer {
 
       this.update(dtSec);
       this.renderer.render(this.scene, this.camera);
-
-      // 紧随 WebGL 渲染后批量绘制 2D Canvas 顶层叠加层
-      this.player.getHeadWorldPosition(this.headWorldPos);
-      this.overlay.render(dtSec, this.camera, {
-        playerName: useStage1Store.getState().playerName,
-        playerHeadWorld: this.headWorldPos,
-        hpRatio: 1,
-      });
+      this.renderOverlay(dtSec);
 
       this.collectMetrics(dtSec);
       this.rafId = requestAnimationFrame(loop);
@@ -133,6 +140,18 @@ export class GameRenderer {
     this.camera.updateProjectionMatrix();
   }
 
+  public triggerSkill(skillId: SkillId): void {
+    this.transport.sendCommand({ type: 'USE_SKILL', skillId });
+  }
+
+  public triggerPickupNearby(): void {
+    this.transport.sendCommand({ type: 'PICKUP_LOOT' });
+  }
+
+  public triggerUsePotion(): void {
+    this.transport.sendCommand({ type: 'USE_POTION' });
+  }
+
   public dispose(): void {
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
@@ -142,6 +161,7 @@ export class GameRenderer {
     this.unsubscribeTransport?.();
     this.unsubscribeGridToggle?.();
     this.groundPicker.dispose();
+    this.vfx.dispose();
     this.builtMap.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentElement === this.container) {
@@ -152,12 +172,59 @@ export class GameRenderer {
   private update(dtSec: number): void {
     this.player.update(dtSec);
     this.groundPicker.update(dtSec);
+    this.vfx.update(dtSec);
 
-    // 平滑阻尼跟随主角
+    for (const m of this.monsters.values()) {
+      m.update(dtSec);
+    }
+    for (const l of this.loots.values()) {
+      l.update(dtSec);
+    }
+
     const damp = 1 - Math.exp(-8 * dtSec);
     this.cameraTarget.lerp(this.player.root.position, damp);
     this.syncCameraPosition();
     this.lighting.updateFollow(this.cameraTarget);
+  }
+
+  private renderOverlay(dtSec: number): void {
+    const store = useStage1Store.getState();
+    const bars: EntityBarEntry[] = [];
+
+    this.player.getHeadWorldPosition(this.tempHeadPos);
+    bars.push({
+      name: `${store.playerName} Lv.${store.playerStats.level}`,
+      worldHead: this.tempHeadPos.clone(),
+      hpRatio: store.playerStats.hp / Math.max(1, store.playerStats.maxHp),
+      isPlayer: true,
+    });
+
+    for (const m of this.monsters.values()) {
+      if (!m.alive) continue;
+      const head = new THREE.Vector3();
+      m.getHeadWorldPosition(head);
+      bars.push({
+        name: m.name,
+        worldHead: head,
+        hpRatio: m.hp / Math.max(1, m.maxHp),
+        isPlayer: false,
+        isElite: m.isElite,
+        statusTag: m.aiState === 'return' ? '归位回血' : undefined,
+      });
+    }
+
+    const lootLabels: LootLabelEntry[] = [];
+    for (const l of this.loots.values()) {
+      const pos = new THREE.Vector3();
+      l.getLabelWorldPosition(pos);
+      lootLabels.push({
+        name: l.snapshot.name,
+        quality: l.snapshot.quality,
+        worldPos: pos,
+      });
+    }
+
+    this.overlay.render(dtSec, this.camera, bars, lootLabels);
   }
 
   private syncCameraPosition(): void {
@@ -175,10 +242,34 @@ export class GameRenderer {
         store.setWorldMeta(
           this.mapConfig.name,
           event.snapshot.player.name,
-          event.snapshot.player.pos
+          event.snapshot.player.pos,
+          event.snapshot.playerStats
         );
+
+        for (const ent of event.snapshot.entities) {
+          if (ent.kind === 'monster') {
+            const mv = new MonsterVisual(ent);
+            this.monsters.set(ent.id, mv);
+            this.scene.add(mv.root);
+          }
+        }
         break;
       }
+
+      case 'ENTITY_SPAWNED': {
+        if (event.entity.kind === 'monster') {
+          const existing = this.monsters.get(event.entity.id);
+          if (existing) {
+            existing.respawn(event.entity);
+          } else {
+            const mv = new MonsterVisual(event.entity);
+            this.monsters.set(event.entity.id, mv);
+            this.scene.add(mv.root);
+          }
+        }
+        break;
+      }
+
       case 'TILE_CLICK_RESULT': {
         this.groundPicker.triggerClickEffect(event.target, event.accepted);
         store.setLastClick({
@@ -190,17 +281,135 @@ export class GameRenderer {
         this.overlay.pushClickToast(event.target, event.accepted);
         break;
       }
+
       case 'ENTITY_MOVED': {
         if (event.entityId === 'player_1') {
           this.player.moveToGrid(event.to, event.facing, event.durationMs);
           store.setPlayerGrid(event.to);
+        } else {
+          const m = this.monsters.get(event.entityId);
+          m?.moveToGrid(event.to, event.facing, event.durationMs);
         }
         break;
       }
+
+      case 'ENTITY_AI_STATE_CHANGED': {
+        const m = this.monsters.get(event.entityId);
+        if (m) m.aiState = event.aiState;
+        break;
+      }
+
+      case 'SKILL_CAST': {
+        if (event.casterId === 'player_1') {
+          this.player.setFacing(event.facing);
+        }
+        this.vfx.spawnSkillEffect(event.skillId, event.affectedTiles);
+        break;
+      }
+
+      case 'DAMAGE_DEALT': {
+        const monster = this.monsters.get(event.targetId);
+        if (monster) {
+          monster.hp = event.targetHp;
+          if (!event.isMiss) monster.triggerHitFlash();
+        }
+        if (event.isMiss) {
+          this.overlay.spawnFloatingText(event.targetPos, 'MISS', '#a8a29e', 13, 28);
+        } else if (event.isCrit) {
+          this.overlay.spawnFloatingText(
+            event.targetPos,
+            `暴击 -${event.amount}`,
+            event.targetId === 'player_1' ? '#ef4444' : '#facc15',
+            18,
+            46
+          );
+        } else {
+          this.overlay.spawnFloatingText(
+            event.targetPos,
+            `-${event.amount}`,
+            event.targetId === 'player_1' ? '#f87171' : '#ffffff',
+            14,
+            34
+          );
+        }
+        break;
+      }
+
+      case 'ENTITY_HEALED': {
+        const m = this.monsters.get(event.entityId);
+        if (m) m.hp = event.hp;
+        this.overlay.spawnFloatingText(event.pos, `+${event.amount}`, '#4ade80', 14, 34);
+        break;
+      }
+
+      case 'ENTITY_DIED': {
+        const m = this.monsters.get(event.entityId);
+        m?.setDead();
+        if (event.expGained) {
+          this.overlay.spawnFloatingText(event.pos, `+${event.expGained} EXP`, '#c084fc', 13, 44);
+        }
+        break;
+      }
+
+      case 'LOOT_DROPPED': {
+        const lv = new LootVisual(event.loot);
+        this.loots.set(event.loot.lootId, lv);
+        this.scene.add(lv.root);
+        break;
+      }
+
+      case 'LOOT_PICKED':
+      case 'LOOT_EXPIRED': {
+        const lv = this.loots.get(event.lootId);
+        if (lv) {
+          this.scene.remove(lv.root);
+          this.loots.delete(event.lootId);
+        }
+        break;
+      }
+
+      case 'PLAYER_STATS_CHANGED': {
+        store.setPlayerStats(event.stats, event.logMessage);
+        break;
+      }
+
       default:
         break;
     }
   };
+
+  private pickInteractiveEntity(clientX: number, clientY: number): {
+    kind: 'monster' | 'loot';
+    id: string;
+  } | null {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    this.pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.entityRaycaster.setFromCamera(this.pointerNdc, this.camera);
+
+    const targets: THREE.Object3D[] = [];
+    for (const m of this.monsters.values()) {
+      if (m.alive) targets.push(m.pickMesh);
+    }
+    for (const l of this.loots.values()) {
+      targets.push(l.pickMesh);
+    }
+    if (targets.length === 0) return null;
+
+    const hits = this.entityRaycaster.intersectObjects(targets, false);
+    const first = hits[0]?.object;
+    if (!first) return null;
+
+    if (first.userData.pickKind === 'monster') {
+      return { kind: 'monster', id: String(first.userData.entityId) };
+    }
+    if (first.userData.pickKind === 'loot') {
+      return { kind: 'loot', id: String(first.userData.lootId) };
+    }
+    return null;
+  }
 
   private collectMetrics(dtSec: number): void {
     this.fpsFrames += 1;
@@ -246,6 +455,19 @@ export class GameRenderer {
 
   private onPointerDown = (e: PointerEvent): void => {
     if (e.button !== 0) return;
+
+    // 1. 优先对活跃怪物与掉落物的简化包围盒执行点选
+    const picked = this.pickInteractiveEntity(e.clientX, e.clientY);
+    if (picked) {
+      if (picked.kind === 'monster') {
+        this.transport.sendCommand({ type: 'ATTACK_ENTITY', targetEntityId: picked.id });
+      } else {
+        this.transport.sendCommand({ type: 'PICKUP_LOOT', lootId: picked.id });
+      }
+      return;
+    }
+
+    // 2. 否则执行 O(1) 虚拟数学平面地面点击拾取
     const coord = this.groundPicker.pickGridFromClientPoint(
       e.clientX,
       e.clientY,
@@ -259,6 +481,20 @@ export class GameRenderer {
       target: coord,
       mode: e.shiftKey ? 'walk' : 'run',
     });
+  };
+
+  private onKeyDown = (e: KeyboardEvent): void => {
+    if (e.repeat) return;
+    if (e.key === '1') {
+      this.triggerSkill('half_moon');
+    } else if (e.key === '2') {
+      this.triggerSkill('fire_sword');
+    } else if (e.key === ' ' || e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      this.triggerPickupNearby();
+    } else if (e.key.toLowerCase() === 'q') {
+      this.triggerUsePotion();
+    }
   };
 
   private onWheel = (e: WheelEvent): void => {
@@ -291,6 +527,7 @@ export class GameRenderer {
     dom.addEventListener('pointermove', this.onPointerMove);
     dom.addEventListener('pointerdown', this.onPointerDown);
     dom.addEventListener('wheel', this.onWheel, { passive: false });
+    window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('resize', this.onResize);
   }
 
@@ -299,6 +536,7 @@ export class GameRenderer {
     dom.removeEventListener('pointermove', this.onPointerMove);
     dom.removeEventListener('pointerdown', this.onPointerDown);
     dom.removeEventListener('wheel', this.onWheel);
+    window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('resize', this.onResize);
   }
 }

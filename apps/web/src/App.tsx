@@ -46,7 +46,12 @@ export const App: React.FC = () => {
       />
 
       {/* 3. 顶层 React 低频交互界面 */}
-      <Stage1DebugPanel onResetZoom={() => rendererRef.current?.resetZoom()} />
+      <Stage1DebugPanel
+        onResetZoom={() => rendererRef.current?.resetZoom()}
+        onCastSkill={(skillId) => rendererRef.current?.triggerSkill(skillId)}
+        onPickup={() => rendererRef.current?.triggerPickupNearby()}
+        onUsePotion={() => rendererRef.current?.triggerUsePotion()}
+      />
     </div>
   );
 };

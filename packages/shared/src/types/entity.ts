@@ -1,10 +1,13 @@
+import type { MonsterAIState } from './combat';
 import type { Direction8, GridCoord } from './grid';
+import type { GroundLootSnapshot } from './loot';
 
 export type EntityKind = 'player' | 'monster' | 'npc';
 
 export interface EntitySnapshot {
   readonly id: string;
   readonly kind: EntityKind;
+  readonly templateId?: string;
   readonly name: string;
   readonly pos: GridCoord;
   readonly facing: Direction8;
@@ -13,13 +16,36 @@ export interface EntitySnapshot {
   readonly mp: number;
   readonly maxMp: number;
   readonly level: number;
-  /** 当前穿戴武器模板 ID（阶段三实时挂点换装使用） */
+  readonly alive: boolean;
+  readonly aiState?: MonsterAIState;
+  readonly isElite?: boolean;
   readonly weaponId: string | null;
+}
+
+export interface PlayerHudStats {
+  readonly hp: number;
+  readonly maxHp: number;
+  readonly mp: number;
+  readonly maxMp: number;
+  readonly level: number;
+  readonly exp: number;
+  readonly nextLevelExp: number;
+  readonly gold: number;
+  readonly potions: number;
+  readonly bagCount: number;
+  readonly killCount: number;
+  readonly minAtk: number;
+  readonly maxAtk: number;
+  readonly def: number;
+  readonly luck: number;
+  readonly cooldownsMs: Readonly<Record<string, number>>;
 }
 
 export interface WorldSnapshot {
   readonly tick: number;
   readonly mapId: string;
   readonly player: EntitySnapshot;
+  readonly playerStats: PlayerHudStats;
   readonly entities: readonly EntitySnapshot[];
+  readonly loots: readonly GroundLootSnapshot[];
 }

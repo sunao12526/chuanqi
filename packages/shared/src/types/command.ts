@@ -1,3 +1,4 @@
+import type { SkillId } from './combat';
 import type { Direction8, GridCoord, MoveMode } from './grid';
 
 /**
@@ -18,14 +19,21 @@ export type GameCommand =
       readonly type: 'STOP_MOVE';
     }
   | {
+      readonly type: 'ATTACK_ENTITY';
+      readonly targetEntityId: string;
+    }
+  | {
       readonly type: 'USE_SKILL';
-      readonly skillId: string;
+      readonly skillId: SkillId;
       readonly targetEntityId?: string;
       readonly targetTile?: GridCoord;
     }
   | {
       readonly type: 'PICKUP_LOOT';
-      readonly lootId: string;
+      readonly lootId?: string;
+    }
+  | {
+      readonly type: 'USE_POTION';
     }
   | {
       readonly type: 'EQUIP_ITEM';
