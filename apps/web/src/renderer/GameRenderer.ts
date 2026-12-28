@@ -223,6 +223,7 @@ export class GameRenderer {
 
   private clearDynamicEntities(): void {
     for (const m of this.monsters.values()) {
+      m.dispose();
       this.scene.remove(m.root);
     }
     this.monsters.clear();
@@ -272,7 +273,7 @@ export class GameRenderer {
     let bossEnt = null;
     for (const ent of snapshot.entities) {
       if (ent.kind === 'monster') {
-        const mv = new MonsterVisual(ent);
+        const mv = new MonsterVisual(ent, this.assets);
         this.monsters.set(ent.id, mv);
         this.scene.add(mv.root);
         if (ent.isBoss) bossEnt = ent;
@@ -390,7 +391,7 @@ export class GameRenderer {
           if (existing) {
             existing.respawn(event.entity);
           } else {
-            const mv = new MonsterVisual(event.entity);
+            const mv = new MonsterVisual(event.entity, this.assets);
             this.monsters.set(event.entity.id, mv);
             this.scene.add(mv.root);
           }
@@ -438,6 +439,8 @@ export class GameRenderer {
       }
 
       case 'DAMAGE_DEALT': {
+        const attackerMonster = this.monsters.get(event.attackerId);
+        attackerMonster?.triggerAttackAnim();
         const monster = this.monsters.get(event.targetId);
         if (monster) {
           monster.hp = event.targetHp;

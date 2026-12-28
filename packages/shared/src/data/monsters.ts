@@ -1,6 +1,27 @@
 import type { MonsterTemplate } from '../types/combat';
 
 export const MONSTER_TEMPLATES: Readonly<Record<string, MonsterTemplate>> = {
+  scarecrow: {
+    id: 'scarecrow',
+    name: '稻草人',
+    level: 1,
+    maxHp: 75,
+    minAtk: 5,
+    maxAtk: 10,
+    def: 1,
+    moveStepMs: 620,
+    attackRange: 1,
+    aggroRadius: 5,
+    leashRadius: 10,
+    attackCooldownMs: 1300,
+    respawnMs: 6500,
+    expReward: 22,
+    colorHex: 0xd97706,
+    accentHex: 0x92400e,
+    scale: 1.0,
+    isElite: false,
+    modelUrl: '/assets/models/scarecrow.glb',
+  },
   skeleton_warrior: {
     id: 'skeleton_warrior',
     name: '白骨战将',

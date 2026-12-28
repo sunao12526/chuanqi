@@ -70,6 +70,7 @@ function buildTestMapProps(): PropPlacement[] {
     if (Math.hypot(x - 12, y - 12) <= 3.5) return true;
     if (Math.hypot(x - 36, y - 35) <= 3.5) return true;
     if (Math.hypot(x - 41, y - 7) <= 3.5) return true;
+    if (Math.hypot(x - 18, y - 31) <= 3.5) return true;
     return false;
   };
 
@@ -93,7 +94,7 @@ function buildTestMapProps(): PropPlacement[] {
 export const TEST_MAP_CONFIG: MapConfig = {
   id: 'map_luoxia_outskirts',
   name: '落霞荒郊',
-  subtitle: '新手试炼野外 · 白骨与矿工聚集地',
+  subtitle: '新手试炼野外 · 稻草人、白骨与矿工聚集地',
   theme: 'outskirts',
   recommendedLevel: 'Lv.1–5',
   width: MAP_WIDTH,
@@ -103,6 +104,14 @@ export const TEST_MAP_CONFIG: MapConfig = {
   safeZoneRadius: 4,
   props: buildTestMapProps(),
   spawnZones: [
+    {
+      id: 'zone_scarecrow_fields',
+      label: '稻草人麦田刷怪区',
+      center: { x: 18, y: 31 },
+      radius: 4,
+      monsterTemplateId: 'scarecrow',
+      maxCount: 5,
+    },
     {
       id: 'zone_skeleton_north',
       label: '白骨荒坡刷怪区',

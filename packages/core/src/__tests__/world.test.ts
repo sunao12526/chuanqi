@@ -3,6 +3,7 @@ import {
   DARK_MINE_MAP_CONFIG,
   DEMON_HALL_MAP_CONFIG,
   MAX_FRAME_DELTA_MS,
+  MONSTER_TEMPLATES,
   TEST_MAP_CONFIG,
   TICK_MS,
   TILE_SIZE,
@@ -165,5 +166,14 @@ describe('Stage 1~4 Headless Core Verification (Node.js Zero-DOM)', () => {
     const restored = new GameWorld(TEST_MAP_CONFIG);
     expect(restored.loadSaveSnapshot(snap)).toBe(true);
     expect(restored.getSnapshot().mapId).toBe(DARK_MINE_MAP_CONFIG.id);
+  });
+
+  it('spawns Lv.1 scarecrow monsters in Luoxia Outskirts with GLB modelUrl configured', () => {
+    const world = new GameWorld(TEST_MAP_CONFIG);
+    const scarecrows = world
+      .getSnapshot()
+      .entities.filter((e) => e.kind === 'monster' && e.templateId === 'scarecrow');
+    expect(scarecrows.length).toBeGreaterThanOrEqual(3);
+    expect(MONSTER_TEMPLATES.scarecrow?.modelUrl).toBe('/assets/models/scarecrow.glb');
   });
 });

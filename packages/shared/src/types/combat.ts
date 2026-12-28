@@ -39,4 +39,5 @@ export interface MonsterTemplate {
   readonly scale: number;
   readonly isElite: boolean;
   readonly isBoss?: boolean;
+  readonly modelUrl?: string;
 }
