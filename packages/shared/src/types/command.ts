@@ -1,5 +1,6 @@
 import type { SkillId } from './combat';
 import type { Direction8, GridCoord, MoveMode } from './grid';
+import type { EquipSlot, ItemQuality } from './loot';
 
 /**
  * 表现层 -> 逻辑内核 标准化输入指令（纯可序列化扁平结构）
@@ -38,4 +39,19 @@ export type GameCommand =
   | {
       readonly type: 'EQUIP_ITEM';
       readonly itemInstanceId: string;
+    }
+  | {
+      readonly type: 'UNEQUIP_ITEM';
+      readonly slot: EquipSlot;
+    }
+  | {
+      readonly type: 'SORT_BAG';
+    }
+  | {
+      readonly type: 'DISMANTLE_ITEM';
+      readonly itemInstanceId: string;
+    }
+  | {
+      readonly type: 'SET_LOOT_FILTER';
+      readonly minQuality: ItemQuality;
     };

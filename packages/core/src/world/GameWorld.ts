@@ -1,26 +1,38 @@
 import {
   DIR8_OFFSETS,
+  DISMANTLE_GOLD_BY_QUALITY,
+  ITEM_TEMPLATES,
   LOOT_EXPIRE_MS,
   MAX_FRAME_DELTA_MS,
   MONSTER_TEMPLATES,
+  QUALITY_RANK,
   RUN_STEP_MS,
   TICK_MS,
   WALK_STEP_MS,
   WARRIOR_SKILLS,
   type Direction8,
   type EntitySnapshot,
+  type EquipSlot,
   type GameCommand,
   type GameEvent,
   type GridCoord,
   type ItemInstance,
+  type ItemQuality,
   type MapConfig,
   type MoveMode,
+  type PlayerAppearance,
   type PlayerHudStats,
+  type SaveSnapshot,
   type SkillId,
   type WorldSnapshot,
 } from '@chuanqi/shared';
 import { findPathAStar } from '../map/AStar';
 import { GridMap } from '../map/GridMap';
+import {
+  createSignedSnapshot,
+  migrateSaveSnapshot,
+  verifySaveSnapshot,
+} from '../save/SaveSerializer';
 import {
   canAcceptMoveDuringLock,
   getSkillAffectedTiles,
@@ -29,6 +41,16 @@ import {
 } from '../systems/CombatSystem';
 import { LootSystem, type ActiveGroundLoot } from '../systems/LootSystem';
 import { updateMonsterFSM, type MonsterRuntime } from '../systems/MonsterAISystem';
+
+const BAG_CAPACITY = 40;
+
+const SLOT_SORT_ORDER: Readonly<Record<EquipSlot, number>> = {
+  weapon: 0,
+  armor: 1,
+  helmet: 2,
+  ring: 3,
+  wings: 4,
+};
 
 interface PendingSkillHit {
   remainingMs: number;
@@ -60,7 +82,8 @@ interface MutablePlayer {
   critRate: number;
   lifesteal: number;
   alive: boolean;
-  weaponId: string | null;
+  lootFilterQuality: ItemQuality;
+  equipped: Partial<Record<EquipSlot, ItemInstance>>;
   bag: ItemInstance[];
   actionLock: ActionLock | null;
   movePath: GridCoord[];
@@ -79,13 +102,27 @@ function createSeededRng(seed: number): () => number {
   };
 }
 
+function createStarterEquip(templateId: string, instanceId: string): ItemInstance | undefined {
+  const tpl = ITEM_TEMPLATES.find((t) => t.id === templateId);
+  if (!tpl) return undefined;
+  return {
+    instanceId,
+    templateId: tpl.id,
+    name: tpl.name,
+    slot: tpl.slot,
+    quality: 'white',
+    enhanceLevel: 0,
+    baseStats: { ...tpl.baseStats },
+    affixes: [],
+  };
+}
+
 /**
  * 20Hz 固定步长纯逻辑世界主控（Headless Simulation）
- * 阶段二完整闭环：
- * - 离散网格走 1 格 / 跑 2 格 + 瞬时占位 + 8 方向 A* 寻路
- * - 战士普攻 + 半月弯刀（扇形）+ 烈火剑法（高爆）+ 前后摇与走砍取消
- * - 2 种怪物 5 状态 FSM（巡逻/追击/攻击/脱战回血归位/死亡重生）
- * - 分级掉落池 + 极品词条 + 拾取与过期清理
+ * 阶段三完整 MVP 闭环：
+ * - 移动寻路、战士战斗、怪物 5 状态 FSM、掉落词条
+ * - 5 部位穿脱互换、总属性实时重算、40 格背包整理/分解/拾取过滤、外观变更事件
+ * - 最小快照导出/校验/读档恢复（零浏览器 API 依赖）
  */
 export class GameWorld {
   public readonly map: GridMap;
@@ -106,6 +143,9 @@ export class GameWorld {
     this.map = new GridMap(mapConfig);
     this.rng = createSeededRng(seed);
 
+    const starterWeapon = createStarterEquip('bronze_sword', 'starter_weapon_1');
+    const starterArmor = createStarterEquip('light_armor', 'starter_armor_1');
+
     this.player = {
       id: 'player_1',
       name: '落霞战神',
@@ -118,17 +158,21 @@ export class GameWorld {
       level: 1,
       exp: 0,
       nextLevelExp: 100,
-      gold: 0,
+      gold: 50,
       potions: 5,
       killCount: 0,
-      minAtk: 18,
-      maxAtk: 32,
-      def: 6,
+      minAtk: 12,
+      maxAtk: 18,
+      def: 4,
       luck: 2,
-      critRate: 0.14,
-      lifesteal: 0.05,
+      critRate: 0.12,
+      lifesteal: 0.04,
       alive: true,
-      weaponId: 'bronze_sword',
+      lootFilterQuality: 'white',
+      equipped: {
+        ...(starterWeapon ? { weapon: starterWeapon } : {}),
+        ...(starterArmor ? { armor: starterArmor } : {}),
+      },
       bag: [],
       actionLock: null,
       movePath: [],
@@ -143,8 +187,153 @@ export class GameWorld {
       mpRegenAccMs: 0,
     };
 
+    this.recomputePlayerStats(true);
     this.map.setOccupant(this.player.pos.x, this.player.pos.y, this.player.id);
     this.spawnInitialMonsters();
+  }
+
+  /**
+   * 结合基础等级成长与当前穿戴装备（基础属性 + 极品词条）动态重建角色属性
+   */
+  private recomputePlayerStats(refillVitals = false): void {
+    const p = this.player;
+    const lvlOffset = p.level - 1;
+
+    let maxHp = 315 + lvlOffset * 55;
+    const maxMp = 120 + lvlOffset * 20;
+    let minAtk = 12 + lvlOffset * 3;
+    let maxAtk = 18 + lvlOffset * 5;
+    let def = 4 + lvlOffset * 2;
+    let luck = 2;
+    let critRate = 0.12;
+    let lifesteal = 0.04;
+
+    for (const item of Object.values(p.equipped)) {
+      if (!item) continue;
+      minAtk += item.baseStats.minAtk ?? 0;
+      maxAtk += item.baseStats.maxAtk ?? 0;
+      def += item.baseStats.def ?? 0;
+      maxHp += item.baseStats.hpMax ?? 0;
+      critRate += item.baseStats.critRate ?? 0;
+
+      for (const affix of item.affixes) {
+        switch (affix.stat) {
+          case 'atkMax':
+            maxAtk += affix.value;
+            break;
+          case 'def':
+            def += affix.value;
+            break;
+          case 'hpMax':
+            maxHp += affix.value;
+            break;
+          case 'critRate':
+            critRate += affix.value;
+            break;
+          case 'lifesteal':
+            lifesteal += affix.value;
+            break;
+          case 'luck':
+            luck += affix.value;
+            break;
+        }
+      }
+    }
+
+    p.maxHp = maxHp;
+    p.maxMp = maxMp;
+    p.minAtk = minAtk;
+    p.maxAtk = Math.max(minAtk, maxAtk);
+    p.def = def;
+    p.luck = Math.min(9, luck);
+    p.critRate = Math.min(0.75, critRate);
+    p.lifesteal = Math.min(0.35, lifesteal);
+
+    if (refillVitals) {
+      p.hp = p.maxHp;
+      p.mp = p.maxMp;
+    } else {
+      p.hp = Math.min(p.hp, p.maxHp);
+      p.mp = Math.min(p.mp, p.maxMp);
+    }
+  }
+
+  private getPlayerAppearance(): PlayerAppearance {
+    const eq = this.player.equipped;
+    return {
+      weaponTemplateId: eq.weapon?.templateId ?? null,
+      weaponQuality: eq.weapon?.quality ?? null,
+      armorTemplateId: eq.armor?.templateId ?? null,
+      wingsTemplateId: eq.wings?.templateId ?? null,
+    };
+  }
+
+  public exportSaveSnapshot(savedAt = Date.now()): SaveSnapshot {
+    const p = this.player;
+    return createSignedSnapshot(
+      this.mapConfig.id,
+      {
+        name: p.name,
+        level: p.level,
+        exp: p.exp,
+        nextLevelExp: p.nextLevelExp,
+        hp: p.hp,
+        mp: p.mp,
+        pos: { ...p.pos },
+        gold: p.gold,
+        potions: p.potions,
+        killCount: p.killCount,
+        lootFilterQuality: p.lootFilterQuality,
+        equipped: { ...p.equipped },
+        bag: [...p.bag],
+      },
+      savedAt
+    );
+  }
+
+  /**
+   * 校验并恢复存档快照；损坏或篡改的快照直接返回 false
+   */
+  public loadSaveSnapshot(raw: unknown): boolean {
+    if (!verifySaveSnapshot(raw)) return false;
+    const migrated = migrateSaveSnapshot(raw);
+    const saved = migrated.player;
+    const p = this.player;
+
+    const oldPos = { ...p.pos };
+    const safePos = this.map.isWalkable(saved.pos.x, saved.pos.y)
+      ? this.map.findNearestFreeTile(saved.pos, 3, p.id) ?? this.mapConfig.playerSpawn
+      : this.mapConfig.playerSpawn;
+
+    this.map.moveOccupant(oldPos, safePos, p.id);
+    p.name = saved.name;
+    p.level = saved.level;
+    p.exp = saved.exp;
+    p.nextLevelExp = saved.nextLevelExp;
+    p.pos = { ...safePos };
+    p.gold = saved.gold;
+    p.potions = saved.potions;
+    p.killCount = saved.killCount;
+    p.lootFilterQuality = saved.lootFilterQuality;
+    p.equipped = { ...saved.equipped };
+    p.bag = [...saved.bag].slice(0, BAG_CAPACITY);
+    p.movePath = [];
+    p.chaseTargetId = null;
+    p.actionLock = null;
+    p.pendingHit = null;
+
+    this.recomputePlayerStats(false);
+    p.hp = Math.min(p.maxHp, Math.max(1, saved.hp));
+    p.mp = Math.min(p.maxMp, Math.max(0, saved.mp));
+
+    this.emitInitSnapshot();
+    this.emit({
+      type: 'APPEARANCE_CHANGED',
+      tick: this.tick,
+      entityId: p.id,
+      appearance: this.getPlayerAppearance(),
+    });
+    return true;
   }
 
   private spawnInitialMonsters(): void {
@@ -221,27 +410,17 @@ export class GameWorld {
     return stepped;
   }
 
-  /**
-   * 确定性 20Hz 单刻主循环：
-   * 1. 消费外部指令 -> 2. 推进玩家移动与动作锁 -> 3. 驱动怪物 5 状态 FSM -> 4. 技能判定帧与掉落清理
-   */
   public stepTick(): void {
     this.tick += 1;
 
-    // 1. 消费外部指令队列
     const pending = this.commandQueue;
     this.commandQueue = [];
     for (const cmd of pending) {
       this.handleCommand(cmd);
     }
 
-    // 2. 推进玩家冷却、动作锁、移动步进与自动追击
     this.updatePlayer(TICK_MS);
-
-    // 3. 驱动怪物 AI 状态机
     this.updateMonsters(TICK_MS);
-
-    // 4. 结算待触发技能判定帧与地面掉落过期清理
     this.updatePendingSkillHit(TICK_MS);
     this.updateGroundLootExpiry(TICK_MS);
   }
@@ -286,7 +465,6 @@ export class GameWorld {
         });
         if (!walkable) return;
 
-        // 点击地面取消追击锁定；若处于攻击后摇取消窗口则立即打断（走砍）
         this.player.chaseTargetId = null;
         if (this.player.actionLock && canAcceptMoveDuringLock(this.player.actionLock)) {
           this.player.actionLock = null;
@@ -337,16 +515,110 @@ export class GameWorld {
         break;
       }
 
+      case 'EQUIP_ITEM': {
+        this.tryEquipItem(cmd.itemInstanceId);
+        break;
+      }
+
+      case 'UNEQUIP_ITEM': {
+        this.tryUnequipItem(cmd.slot);
+        break;
+      }
+
+      case 'SORT_BAG': {
+        this.player.bag.sort((a, b) => {
+          const qDiff = QUALITY_RANK[b.quality] - QUALITY_RANK[a.quality];
+          if (qDiff !== 0) return qDiff;
+          const sDiff = SLOT_SORT_ORDER[a.slot] - SLOT_SORT_ORDER[b.slot];
+          if (sDiff !== 0) return sDiff;
+          return a.name.localeCompare(b.name, 'zh-CN');
+        });
+        this.emitStatsChanged('背包已按品质与部位一键整理');
+        break;
+      }
+
+      case 'DISMANTLE_ITEM': {
+        this.tryDismantleItem(cmd.itemInstanceId);
+        break;
+      }
+
+      case 'SET_LOOT_FILTER': {
+        this.player.lootFilterQuality = cmd.minQuality;
+        this.emitStatsChanged();
+        break;
+      }
+
       default:
         break;
     }
+  }
+
+  private tryEquipItem(itemInstanceId: string): void {
+    const p = this.player;
+    const idx = p.bag.findIndex((i) => i.instanceId === itemInstanceId);
+    if (idx === -1) return;
+
+    const item = p.bag[idx]!;
+    p.bag.splice(idx, 1);
+
+    const prev = p.equipped[item.slot];
+    if (prev) {
+      p.bag.splice(idx, 0, prev);
+    }
+    p.equipped[item.slot] = item;
+
+    this.recomputePlayerStats(false);
+    this.emit({
+      type: 'APPEARANCE_CHANGED',
+      tick: this.tick,
+      entityId: p.id,
+      appearance: this.getPlayerAppearance(),
+    });
+    this.emitStatsChanged(`已穿戴【${item.name}】`);
+    this.emit({ type: 'SAVE_TRIGGERED', tick: this.tick, reason: 'equip_change' });
+  }
+
+  private tryUnequipItem(slot: EquipSlot): void {
+    const p = this.player;
+    const current = p.equipped[slot];
+    if (!current) return;
+    if (p.bag.length >= BAG_CAPACITY) {
+      this.emitStatsChanged('背包已满，无法卸下装备');
+      return;
+    }
+
+    delete p.equipped[slot];
+    p.bag.push(current);
+
+    this.recomputePlayerStats(false);
+    this.emit({
+      type: 'APPEARANCE_CHANGED',
+      tick: this.tick,
+      entityId: p.id,
+      appearance: this.getPlayerAppearance(),
+    });
+    this.emitStatsChanged(`已卸下【${current.name}】`);
+    this.emit({ type: 'SAVE_TRIGGERED', tick: this.tick, reason: 'equip_change' });
+  }
+
+  private tryDismantleItem(itemInstanceId: string): void {
+    const p = this.player;
+    const idx = p.bag.findIndex((i) => i.instanceId === itemInstanceId);
+    if (idx === -1) return;
+
+    const item = p.bag[idx]!;
+    p.bag.splice(idx, 1);
+    const goldGain = DISMANTLE_GOLD_BY_QUALITY[item.quality];
+    p.gold += goldGain;
+
+    this.emitStatsChanged(`分解【${item.name}】获得 ${goldGain} 金币`);
+    this.emit({ type: 'SAVE_TRIGGERED', tick: this.tick, reason: 'dismantle' });
   }
 
   private updatePlayer(dtMs: number): void {
     const p = this.player;
     if (!p.alive) return;
 
-    // 冷却推进
     let cdChanged = false;
     (Object.keys(p.cooldownsMs) as SkillId[]).forEach((skillId) => {
       if (p.cooldownsMs[skillId] > 0) {
@@ -355,7 +627,6 @@ export class GameWorld {
       }
     });
 
-    // 自然回蓝（每秒 +3 MP）
     p.mpRegenAccMs += dtMs;
     if (p.mpRegenAccMs >= 1000) {
       p.mpRegenAccMs -= 1000;
@@ -365,7 +636,6 @@ export class GameWorld {
       }
     }
 
-    // 推进动作锁
     if (p.actionLock) {
       p.actionLock.remainingMs -= dtMs;
       if (p.actionLock.remainingMs <= 0) {
@@ -373,7 +643,6 @@ export class GameWorld {
       }
     }
 
-    // 处理追击锁定目标
     if (p.chaseTargetId) {
       const target = this.monsters.get(p.chaseTargetId);
       if (!target || !target.alive) {
@@ -391,7 +660,6 @@ export class GameWorld {
             ignoreEntityId: p.id,
             allowOccupiedGoal: true,
           });
-          // 去掉怪物自身所占的终点格
           const last = p.movePath[p.movePath.length - 1];
           if (last && last.x === target.pos.x && last.y === target.pos.y) {
             p.movePath.pop();
@@ -400,7 +668,6 @@ export class GameWorld {
       }
     }
 
-    // 离散网格步进：走 1 格 / 跑 2 格
     if (p.movePath.length > 0 && canAcceptMoveDuringLock(p.actionLock)) {
       if (p.actionLock) p.actionLock = null;
       this.advancePlayerAlongPath();
@@ -417,7 +684,6 @@ export class GameWorld {
     if (!step1) return;
 
     if (!this.map.isPassable(step1.x, step1.y, p.id)) {
-      // 动态障碍重算
       const goal = p.movePath[p.movePath.length - 1];
       p.movePath = goal
         ? findPathAStar(this.map, p.pos, goal, { ignoreEntityId: p.id })
@@ -427,7 +693,6 @@ export class GameWorld {
 
     const dir1 = GridMap.computeFacing(p.pos, step1);
 
-    // 跑步模式：若连续两格同方向且中点与终点均无障碍，一次性推进 2 格（经典传世手感）
     if (p.moveMode === 'run' && p.movePath.length >= 2) {
       const step2 = p.movePath[1]!;
       const dir2 = GridMap.computeFacing(step1, step2);
@@ -439,7 +704,6 @@ export class GameWorld {
       }
     }
 
-    // 步行或转弯格推进 1 格
     p.movePath.shift();
     this.commitPlayerMove(step1, dir1, 'walk', WALK_STEP_MS);
   }
@@ -470,7 +734,6 @@ export class GameWorld {
   ): void {
     const p = this.player;
     const from = { ...p.pos };
-    // 发出步进瞬间即刻逻辑占位目标格，防止与怪物重叠
     this.map.moveOccupant(from, to, p.id);
     p.pos = { ...to };
     p.facing = facing;
@@ -503,7 +766,6 @@ export class GameWorld {
       return false;
     }
 
-    // 确定朝向：优先面向指定目标或当前追击怪物
     let resolvedTargetPos = targetTile;
     const explicitMonster =
       (targetEntityId ? this.monsters.get(targetEntityId) : undefined) ??
@@ -516,7 +778,6 @@ export class GameWorld {
       p.facing = GridMap.computeFacing(p.pos, resolvedTargetPos);
     }
 
-    // 单体技能限制在射程内命中目标格，否则朝面朝方向挥空斩
     const singleTile =
       resolvedTargetPos && GridMap.chebyshevDist(p.pos, resolvedTargetPos) <= skill.range
         ? resolvedTargetPos
@@ -533,7 +794,6 @@ export class GameWorld {
     p.movePath = [];
 
     const totalLockMs = skill.windupMs + skill.activeMs + skill.recoveryMs;
-    // 后摇最后 100ms 允许走砍取消
     const cancelWindowMs = Math.min(100, Math.floor(skill.recoveryMs * 0.5));
     p.actionLock = {
       kind: 'attack',
@@ -579,7 +839,6 @@ export class GameWorld {
       if (!m.alive || m.aiState === 'return') continue;
       if (!hitSet.has(`${m.pos.x},${m.pos.y}`)) continue;
 
-      // 受击建立仇恨
       m.aggroTargetId = p.id;
 
       const dmg = resolveDamage(
@@ -647,18 +906,14 @@ export class GameWorld {
     p.killCount += 1;
     p.exp += m.template.expReward;
     let levelUpMsg: string | undefined;
+    let leveledUp = false;
 
     while (p.exp >= p.nextLevelExp) {
       p.exp -= p.nextLevelExp;
       p.level += 1;
       p.nextLevelExp = Math.round(p.nextLevelExp * 1.5);
-      p.maxHp += 55;
-      p.maxMp += 20;
-      p.hp = p.maxHp;
-      p.mp = p.maxMp;
-      p.minAtk += 3;
-      p.maxAtk += 5;
-      p.def += 2;
+      leveledUp = true;
+      this.recomputePlayerStats(true);
       levelUpMsg = `恭喜升级！当前 Lv.${p.level}，生命与攻击力大幅提升`;
     }
 
@@ -671,7 +926,6 @@ export class GameWorld {
       expGained: m.template.expReward,
     });
 
-    // 生成周边掉落坐标并执行分级掉落池抽取
     const dropTiles: GridCoord[] = [{ ...m.pos }];
     for (const [dx, dy] of DIR8_OFFSETS) {
       const nx = m.pos.x + dx;
@@ -699,6 +953,9 @@ export class GameWorld {
     }
 
     this.emitStatsChanged(levelUpMsg ?? rareDropLog);
+    if (leveledUp) {
+      this.emit({ type: 'SAVE_TRIGGERED', tick: this.tick, reason: 'level_up' });
+    }
   }
 
   private updateMonsters(dtMs: number): void {
@@ -796,9 +1053,9 @@ export class GameWorld {
     });
 
     if (p.hp <= 0) {
-      // 单机防挫败：阵亡后自动在落霞安全区满血复活
       const oldPos = { ...p.pos };
-      const spawn = this.map.findNearestFreeTile(this.mapConfig.playerSpawn, 3) ?? this.mapConfig.playerSpawn;
+      const spawn =
+        this.map.findNearestFreeTile(this.mapConfig.playerSpawn, 3) ?? this.mapConfig.playerSpawn;
       this.map.moveOccupant(oldPos, spawn, p.id);
       p.pos = { ...spawn };
       p.hp = p.maxHp;
@@ -832,9 +1089,16 @@ export class GameWorld {
     if (lootId) {
       target = this.groundLoots.get(lootId);
     } else {
-      // 未指定 ID 时一键拾取角色周围 2 格内最近的掉落
+      const minRank = QUALITY_RANK[p.lootFilterQuality];
       let bestDist = Infinity;
       for (const entry of this.groundLoots.values()) {
+        // 一键拾取过滤：自动跳过低于过滤品质的装备
+        if (
+          entry.snapshot.kind === 'equipment' &&
+          QUALITY_RANK[entry.snapshot.quality] < minRank
+        ) {
+          continue;
+        }
         const d = GridMap.chebyshevDist(p.pos, entry.snapshot.pos);
         if (d <= 2 && d < bestDist) {
           bestDist = d;
@@ -845,7 +1109,6 @@ export class GameWorld {
 
     if (!target) return;
     if (GridMap.chebyshevDist(p.pos, target.snapshot.pos) > 2) {
-      // 距离较远时自动寻路过去
       p.moveMode = 'run';
       p.movePath = findPathAStar(this.map, p.pos, target.snapshot.pos, {
         ignoreEntityId: p.id,
@@ -854,15 +1117,24 @@ export class GameWorld {
     }
 
     const loot = target.snapshot;
+    if (loot.kind === 'equipment' && p.bag.length >= BAG_CAPACITY) {
+      this.emitStatsChanged('背包已满（40/40），请先整理或分解装备');
+      return;
+    }
+
     this.groundLoots.delete(loot.lootId);
 
     let msg = `拾取了【${loot.name}】`;
+    let isRareEquip = false;
     if (loot.kind === 'gold') {
       p.gold += loot.goldAmount ?? 0;
     } else if (loot.kind === 'potion') {
       p.potions += 1;
     } else if (loot.kind === 'equipment' && loot.item) {
       p.bag.push(loot.item);
+      if (QUALITY_RANK[loot.item.quality] >= QUALITY_RANK.blue) {
+        isRareEquip = true;
+      }
       if (loot.item.affixes.length > 0) {
         msg = `拾取【${loot.item.name}】（${loot.item.affixes.map((a) => a.label).join(' / ')}）`;
       }
@@ -876,6 +1148,10 @@ export class GameWorld {
       loot,
     });
     this.emitStatsChanged(msg);
+
+    if (isRareEquip) {
+      this.emit({ type: 'SAVE_TRIGGERED', tick: this.tick, reason: 'rare_loot' });
+    }
   }
 
   private tryUsePotion(): void {
@@ -924,7 +1200,8 @@ export class GameWorld {
       maxMp: p.maxMp,
       level: p.level,
       alive: p.alive,
-      weaponId: p.weaponId,
+      weaponId: p.equipped.weapon?.templateId ?? null,
+      appearance: this.getPlayerAppearance(),
     };
   }
 
@@ -961,11 +1238,17 @@ export class GameWorld {
       gold: p.gold,
       potions: p.potions,
       bagCount: p.bag.length,
+      bagCapacity: BAG_CAPACITY,
       killCount: p.killCount,
       minAtk: p.minAtk,
       maxAtk: p.maxAtk,
       def: p.def,
       luck: p.luck,
+      critRate: p.critRate,
+      lifesteal: p.lifesteal,
+      lootFilterQuality: p.lootFilterQuality,
+      equipped: { ...p.equipped },
+      bag: [...p.bag],
       cooldownsMs: { ...p.cooldownsMs },
     };
   }

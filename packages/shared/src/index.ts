@@ -2,6 +2,7 @@ export * from './constants';
 export * from './types/grid';
 export * from './types/combat';
 export * from './types/loot';
+export * from './types/save';
 export * from './types/entity';
 export * from './types/command';
 export * from './types/event';

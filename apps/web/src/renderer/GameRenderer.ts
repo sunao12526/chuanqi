@@ -1,12 +1,15 @@
 import * as THREE from 'three';
 import {
+  TILE_SIZE,
+  type EquipSlot,
   type GameEvent,
   type GridCoord,
+  type ItemQuality,
   type MapConfig,
   type SkillId,
 } from '@chuanqi/shared';
 import type { ITransport } from '../bridge/ITransport';
-import { useStage1Store } from '../bridge/store';
+import { useStage1Store, type MinimapBlip } from '../bridge/store';
 import {
   HudOverlay2D,
   type EntityBarEntry,
@@ -25,15 +28,16 @@ const MIN_ZOOM = 0.65;
 const MAX_ZOOM = 1.85;
 const CAMERA_ISO_OFFSET = new THREE.Vector3(26, 26 * Math.SQRT2, 26);
 
-/**
- * 原生 Three.js 2.5D 锁视角渲染器
- * 阶段二新增：活跃怪物/掉落简化包围盒点选、技能光效、品质冲天光柱与对象池伤害飘字
- */
+export interface RendererSaveCallback {
+  onKeyEventSave: (reason: string) => void;
+}
+
 export class GameRenderer {
   private readonly container: HTMLElement;
   private readonly transport: ITransport;
   private readonly mapConfig: MapConfig;
   private readonly isWalkableCheck: (x: number, y: number) => boolean;
+  private readonly saveCb?: RendererSaveCallback;
 
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
@@ -58,6 +62,7 @@ export class GameRenderer {
   private lastFrameTime = 0;
   private fpsFrames = 0;
   private fpsElapsed = 0;
+  private minimapElapsed = 0;
   private unsubscribeTransport: (() => void) | null = null;
   private unsubscribeGridToggle: (() => void) | null = null;
 
@@ -66,12 +71,14 @@ export class GameRenderer {
     overlayCanvas: HTMLCanvasElement,
     transport: ITransport,
     mapConfig: MapConfig,
-    isWalkableCheck: (x: number, y: number) => boolean
+    isWalkableCheck: (x: number, y: number) => boolean,
+    saveCb?: RendererSaveCallback
   ) {
     this.container = container;
     this.transport = transport;
     this.mapConfig = mapConfig;
     this.isWalkableCheck = isWalkableCheck;
+    this.saveCb = saveCb;
 
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
@@ -96,6 +103,7 @@ export class GameRenderer {
 
     this.lighting = new LightingRig(this.scene);
     this.builtMap = buildMapScene(mapConfig);
+    this.builtMap.gridLines.visible = useStage1Store.getState().showGridLines;
     this.scene.add(this.builtMap.root);
 
     this.groundPicker = new GroundPicker(this.scene);
@@ -128,7 +136,7 @@ export class GameRenderer {
       this.renderer.render(this.scene, this.camera);
       this.renderOverlay(dtSec);
 
-      this.collectMetrics(dtSec);
+      this.collectLowFreqUiMetrics(dtSec);
       this.rafId = requestAnimationFrame(loop);
     };
     this.rafId = requestAnimationFrame(loop);
@@ -150,6 +158,26 @@ export class GameRenderer {
 
   public triggerUsePotion(): void {
     this.transport.sendCommand({ type: 'USE_POTION' });
+  }
+
+  public triggerEquipItem(itemInstanceId: string): void {
+    this.transport.sendCommand({ type: 'EQUIP_ITEM', itemInstanceId });
+  }
+
+  public triggerUnequipItem(slot: EquipSlot): void {
+    this.transport.sendCommand({ type: 'UNEQUIP_ITEM', slot });
+  }
+
+  public triggerSortBag(): void {
+    this.transport.sendCommand({ type: 'SORT_BAG' });
+  }
+
+  public triggerDismantleItem(itemInstanceId: string): void {
+    this.transport.sendCommand({ type: 'DISMANTLE_ITEM', itemInstanceId });
+  }
+
+  public triggerSetLootFilter(minQuality: ItemQuality): void {
+    this.transport.sendCommand({ type: 'SET_LOOT_FILTER', minQuality });
   }
 
   public dispose(): void {
@@ -237,6 +265,9 @@ export class GameRenderer {
     switch (event.type) {
       case 'WORLD_INIT': {
         this.player.snapToGrid(event.snapshot.player.pos);
+        if (event.snapshot.player.appearance) {
+          this.player.applyAppearance(event.snapshot.player.appearance);
+        }
         this.cameraTarget.copy(this.player.root.position);
         this.syncCameraPosition();
         store.setWorldMeta(
@@ -246,13 +277,32 @@ export class GameRenderer {
           event.snapshot.playerStats
         );
 
+        // 同步怪物实例（支持读档后重绘不重复叠加）
         for (const ent of event.snapshot.entities) {
           if (ent.kind === 'monster') {
-            const mv = new MonsterVisual(ent);
-            this.monsters.set(ent.id, mv);
-            this.scene.add(mv.root);
+            const existing = this.monsters.get(ent.id);
+            if (existing) {
+              if (ent.alive) existing.respawn(ent);
+              else existing.setDead();
+            } else {
+              const mv = new MonsterVisual(ent);
+              this.monsters.set(ent.id, mv);
+              this.scene.add(mv.root);
+            }
           }
         }
+        break;
+      }
+
+      case 'APPEARANCE_CHANGED': {
+        if (event.entityId === 'player_1') {
+          this.player.applyAppearance(event.appearance);
+        }
+        break;
+      }
+
+      case 'SAVE_TRIGGERED': {
+        this.saveCb?.onKeyEventSave(event.reason);
         break;
       }
 
@@ -272,12 +322,6 @@ export class GameRenderer {
 
       case 'TILE_CLICK_RESULT': {
         this.groundPicker.triggerClickEffect(event.target, event.accepted);
-        store.setLastClick({
-          target: event.target,
-          walkable: event.walkable,
-          accepted: event.accepted,
-          tick: event.tick,
-        });
         this.overlay.pushClickToast(event.target, event.accepted);
         break;
       }
@@ -411,10 +455,10 @@ export class GameRenderer {
     return null;
   }
 
-  private collectMetrics(dtSec: number): void {
+  private collectLowFreqUiMetrics(dtSec: number): void {
     this.fpsFrames += 1;
     this.fpsElapsed += dtSec;
-    if (this.fpsElapsed >= 0.4) {
+    if (this.fpsElapsed >= 0.45) {
       const fps = Math.round(this.fpsFrames / this.fpsElapsed);
       useStage1Store.getState().setMetrics({
         fps,
@@ -424,6 +468,32 @@ export class GameRenderer {
       });
       this.fpsFrames = 0;
       this.fpsElapsed = 0;
+    }
+
+    // 小地图低频刷新（4Hz），避免每帧触发 React 重绘
+    this.minimapElapsed += dtSec;
+    if (this.minimapElapsed >= 0.25) {
+      this.minimapElapsed = 0;
+      const blips: MinimapBlip[] = [];
+      for (const m of this.monsters.values()) {
+        if (!m.alive) continue;
+        blips.push({
+          x: Math.floor(m.root.position.x / TILE_SIZE),
+          y: Math.floor(m.root.position.z / TILE_SIZE),
+          kind: m.isElite ? 'elite' : 'monster',
+        });
+      }
+      for (const l of this.loots.values()) {
+        if (l.snapshot.quality !== 'white') {
+          blips.push({
+            x: l.snapshot.pos.x,
+            y: l.snapshot.pos.y,
+            kind: 'loot',
+            quality: l.snapshot.quality,
+          });
+        }
+      }
+      useStage1Store.getState().setMinimapBlips(blips);
     }
   }
 
@@ -455,8 +525,8 @@ export class GameRenderer {
 
   private onPointerDown = (e: PointerEvent): void => {
     if (e.button !== 0) return;
+    if (useStage1Store.getState().activeModal !== 'none') return;
 
-    // 1. 优先对活跃怪物与掉落物的简化包围盒执行点选
     const picked = this.pickInteractiveEntity(e.clientX, e.clientY);
     if (picked) {
       if (picked.kind === 'monster') {
@@ -467,7 +537,6 @@ export class GameRenderer {
       return;
     }
 
-    // 2. 否则执行 O(1) 虚拟数学平面地面点击拾取
     const coord = this.groundPicker.pickGridFromClientPoint(
       e.clientX,
       e.clientY,
@@ -485,19 +554,38 @@ export class GameRenderer {
 
   private onKeyDown = (e: KeyboardEvent): void => {
     if (e.repeat) return;
-    if (e.key === '1') {
+    const key = e.key.toLowerCase();
+    const store = useStage1Store.getState();
+
+    if (key === 'b' || key === 'i') {
+      store.toggleModal('inventory');
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (store.activeModal === 'inventory') {
+        store.setActiveModal('none');
+      } else {
+        store.toggleModal('system');
+      }
+      return;
+    }
+
+    if (store.activeModal !== 'none') return;
+
+    if (key === '1') {
       this.triggerSkill('half_moon');
-    } else if (e.key === '2') {
+    } else if (key === '2') {
       this.triggerSkill('fire_sword');
-    } else if (e.key === ' ' || e.key.toLowerCase() === 'f') {
+    } else if (e.key === ' ' || key === 'f') {
       e.preventDefault();
       this.triggerPickupNearby();
-    } else if (e.key.toLowerCase() === 'q') {
+    } else if (key === 'q') {
       this.triggerUsePotion();
     }
   };
 
   private onWheel = (e: WheelEvent): void => {
+    if (useStage1Store.getState().activeModal !== 'none') return;
     e.preventDefault();
     const delta = e.deltaY > 0 ? -0.1 : 0.1;
     this.zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, this.zoom + delta));

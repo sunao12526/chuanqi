@@ -1,7 +1,1 @@
-/**
- * 阶段三扩展目录：
- * - 基于 Dexie.js (IndexedDB) 的多槽位本地存档
- * - 60 秒定时 + 关键事件双触发异步落盘
- * - 3 份滚动快照防坏档 + 导入/导出校验
- */
-export {};
+export * from './SaveManager';

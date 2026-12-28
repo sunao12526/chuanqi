@@ -52,6 +52,38 @@ export interface GroundLootSnapshot {
   readonly item?: ItemInstance;
 }
 
+export const QUALITY_RANK: Readonly<Record<ItemQuality, number>> = {
+  white: 0,
+  green: 1,
+  blue: 2,
+  purple: 3,
+  orange: 4,
+};
+
+export const QUALITY_LABELS: Readonly<Record<ItemQuality, string>> = {
+  white: '普通',
+  green: '优秀',
+  blue: '精良',
+  purple: '史诗',
+  orange: '极品',
+};
+
+export const SLOT_LABELS: Readonly<Record<EquipSlot, string>> = {
+  weapon: '武器',
+  helmet: '头盔',
+  armor: '战甲',
+  ring: '戒指',
+  wings: '战翼',
+};
+
+export const DISMANTLE_GOLD_BY_QUALITY: Readonly<Record<ItemQuality, number>> = {
+  white: 15,
+  green: 40,
+  blue: 100,
+  purple: 260,
+  orange: 600,
+};
+
 export const QUALITY_COLOR_HEX: Readonly<Record<ItemQuality, number>> = {
   white: 0xd6d3d1,
   green: 0x4ade80,

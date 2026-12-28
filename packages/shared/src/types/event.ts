@@ -1,5 +1,10 @@
 import type { MonsterAIState, SkillId } from './combat';
-import type { EntitySnapshot, PlayerHudStats, WorldSnapshot } from './entity';
+import type {
+  EntitySnapshot,
+  PlayerAppearance,
+  PlayerHudStats,
+  WorldSnapshot,
+} from './entity';
 import type { Direction8, GridCoord, MoveMode } from './grid';
 import type { GroundLootSnapshot } from './loot';
 
@@ -45,6 +50,12 @@ export type GameEvent =
       readonly tick: number;
       readonly entityId: string;
       readonly aiState: MonsterAIState;
+    }
+  | {
+      readonly type: 'APPEARANCE_CHANGED';
+      readonly tick: number;
+      readonly entityId: string;
+      readonly appearance: PlayerAppearance;
     }
   | {
       readonly type: 'SKILL_CAST';
@@ -107,4 +118,9 @@ export type GameEvent =
       readonly tick: number;
       readonly stats: PlayerHudStats;
       readonly logMessage?: string;
+    }
+  | {
+      readonly type: 'SAVE_TRIGGERED';
+      readonly tick: number;
+      readonly reason: 'level_up' | 'rare_loot' | 'equip_change' | 'dismantle';
     };
