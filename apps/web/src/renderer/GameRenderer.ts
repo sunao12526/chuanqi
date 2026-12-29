@@ -118,7 +118,7 @@ export class GameRenderer {
 
     this.groundPicker = new GroundPicker(this.scene);
     this.vfx = new SkillVfxManager(this.scene);
-    this.player = new PlayerPlaceholder(initialMapConfig.playerSpawn);
+    this.player = new PlayerPlaceholder(initialMapConfig.playerSpawn, this.assets);
     this.scene.add(this.player.root);
 
     this.cameraTarget.copy(this.player.root.position);
@@ -211,6 +211,7 @@ export class GameRenderer {
     this.unsubscribeTransport?.();
     this.unsubscribeGridToggle?.();
     this.clearDynamicEntities();
+    this.player.dispose();
     this.groundPicker.dispose();
     this.vfx.dispose();
     this.builtMap.dispose();
@@ -433,6 +434,7 @@ export class GameRenderer {
       case 'SKILL_CAST': {
         if (event.casterId === 'player_1') {
           this.player.setFacing(event.facing);
+          this.player.triggerAttackAnim();
         }
         this.vfx.spawnSkillEffect(event.skillId, event.affectedTiles);
         break;
